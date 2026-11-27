@@ -34,6 +34,8 @@
         .session-info { flex-grow: 1; }
         .session-actions { flex-shrink: 0; }
         .remaining-time { font-size: 12px; color: #aaa; }
+        .session-alias { display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 10px; background: #0d6efd; color: #fff; font-size: 11px; }
+        .session-alias.none { background: #555; }
         .security-status { padding: 10px; border-radius: 5px; margin: 10px 0; }
         .security-on { background: #28a745; }
         .security-off { background: #dc3545; }
@@ -487,7 +489,37 @@
             <div id="userList">
                 <!-- User list will be loaded here -->
             </div>
-            
+
+            <h2>Auto-Enroll Instances</h2>
+            <div class="nginx-section">
+                <div class="form-group">
+                    <div class="checkbox-group">
+                        <input type="checkbox" id="autoEnrollEnabled">
+                        <label for="autoEnrollEnabled" style="display: inline;">Instance discovery active (auto)</label>
+                    </div>
+                    <div class="help-text">Scans the shared instance directory and routes each user directly to the IP of their slot, skipping nginx. Instance discovery always stays active in the backend regardless of this flag. Keep hostnames such as comfy1.protv-ai-03-01.ai.protv.ro mapped to users.</div>
+                </div>
+                <div class="form-group">
+                    <label>Instance Directory:</label>
+                    <input type="text" id="autoEnrollDir" placeholder="/data/comfy-python/comfy_instances" style="width: 100%;">
+                </div>
+                <div class="form-group">
+                    <label>Scan Interval (seconds):</label>
+                    <input type="number" id="autoEnrollInterval" value="10" min="2">
+                </div>
+                <div class="form-group">
+                    <label>TTL (seconds):</label>
+                    <input type="number" id="autoEnrollTtl" value="90" min="30">
+                </div>
+                <button onclick="saveAutoEnroll()" class="security">Save Auto-Enroll Settings</button>
+                <div id="autoEnrollMessage" style="margin-top: 10px;"></div>
+
+                <h3>Discovered Instances</h3>
+                <div id="instancesList">
+                    <p>No instance data loaded.</p>
+                </div>
+            </div>
+
             <h2>Server Settings</h2>
             <div class="nginx-section">
                 <div class="form-group">
@@ -501,6 +533,24 @@
                 <button onclick="saveServerSettings()" class="security">Save Port Settings</button>
                 <button onclick="restartServer()" class="delete">Restart Server</button>
                 <div id="serverSettingsMessage" style="margin-top: 10px;"></div>
+            </div>
+
+            <h2>LLM UI (llama.cpp)</h2>
+            <div class="nginx-section">
+                <p>Setarea <code>llm_UI</code>: interfața serverului llama.cpp, disponibilă pentru toți utilizatorii autentificați pe ruta separată <code>/llm/</code> (nu afectează proxy-ul ComfyUI).</p>
+                <div class="form-group">
+                    <div class="checkbox-group">
+                        <input type="checkbox" id="llmUiEnabled">
+                        <label for="llmUiEnabled" style="display: inline;">Enable LLM UI route (/llm/)</label>
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label>LLM Server URL (llama-server):</label>
+                    <input type="text" id="llmUiUrl" placeholder="https://llm-inferance-server.dgx-spark-10.ai.protv.ro" style="width: 100%;">
+                    <div class="help-text">URL-ul complet al serverului llama.cpp (inclusiv https://). Ex: https://llm-inferance-server.dgx-spark-10.ai.protv.ro</div>
+                </div>
+                <button onclick="saveLlmUiSettings()" class="security">Save LLM UI Settings</button>
+                <div id="llmUiMessage" style="margin-top: 10px;"></div>
             </div>
 
             <h2>Workflow Settings</h2>
@@ -736,7 +786,7 @@
     </div>
 
     {% raw about_modal %}
-    <script src="/static/js/main.js"></script>
+    <script src="/static/js/main.js?v=20261023"></script>
     <script>
         // Override main.js automatic session checks that cause 404s on Admin port
         function initSessionMonitoring() { /* Admin session is handled differently */ }
@@ -805,6 +855,8 @@
                 loadNginxUsersList();
             } else if (tabName === 'analytics') {
                 loadUsageStats();
+            } else if (tabName === 'settings') {
+                loadAutoEnroll();
             } else {
                 stopAdminChatAutoRefresh();
             }
@@ -925,6 +977,15 @@
             }
         }
 
+        // aliasul e text ales de utilizator (din lista ALIASES): escape înainte
+        // de a intra în innerHTML, ca să nu poată injecta markup în panoul admin
+        function escapeSessionText(value) {
+            return String(value === null || value === undefined ? '' : value)
+                .replace(/[&<>"']/g, ch => ({
+                    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+                }[ch]));
+        }
+
         function updateSessions(data) {
             const list = document.getElementById('sessionList');
             list.innerHTML = '';
@@ -932,9 +993,13 @@
             data.sessions.forEach(session => {
                 const item = document.createElement('div');
                 item.className = 'session-item';
+                const aliasBadge = session.alias
+                    ? `<span class="session-alias">alias: ${escapeSessionText(session.alias)}</span>`
+                    : '<span class="session-alias none">no alias</span>';
                 item.innerHTML = `
                     <div class="session-info">
                         <strong>${session.user}</strong> - ${session.session_id.substring(0, 8)}...
+                        ${aliasBadge}
                         <div class="remaining-time">${session.remaining_time}</div>
                     </div>
                     <div class="session-actions">
@@ -1212,6 +1277,84 @@
                 });
         }
 
+        function loadAutoEnroll() {
+            fetch('/admin/api/auto-enroll')
+                .then(r => r.json())
+                .then(data => {
+                    document.getElementById('autoEnrollEnabled').checked = !!data.enabled;
+                    document.getElementById('autoEnrollDir').value = data.dir || '/data/comfy-python/comfy_instances';
+                    document.getElementById('autoEnrollInterval').value = data.scan_interval || 10;
+                    document.getElementById('autoEnrollTtl').value = data.ttl || 90;
+                });
+            loadInstances();
+        }
+
+        function saveAutoEnroll() {
+            const settings = {
+                enabled: document.getElementById('autoEnrollEnabled').checked,
+                dir: document.getElementById('autoEnrollDir').value,
+                scan_interval: parseInt(document.getElementById('autoEnrollInterval').value) || 10,
+                ttl: parseInt(document.getElementById('autoEnrollTtl').value) || 90
+            };
+
+            fetch('/admin/api/auto-enroll', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(settings)
+            })
+            .then(r => r.json())
+            .then(data => {
+                const msg = document.getElementById('autoEnrollMessage');
+                if (data.success) {
+                    msg.style.color = '#28a745';
+                    msg.textContent = 'Auto-enroll settings saved.';
+                    if (!document.getElementById('autoEnrollEnabled').checked) {
+                        const note = document.createElement('div');
+                        note.style.color = '#ffc107';
+                        note.style.marginTop = '8px';
+                        note.textContent = 'Note: instance discovery stays active in the backend even when unchecked.';
+                        msg.appendChild(note);
+                    }
+                    loadInstances();
+                } else {
+                    msg.style.color = '#dc3545';
+                    msg.textContent = 'Error: ' + (data.error || 'unknown');
+                }
+            });
+        }
+
+        function loadInstances() {
+            fetch('/admin/api/instances')
+                .then(r => r.json())
+                .then(data => {
+                    const list = document.getElementById('instancesList');
+                    const ids = Object.keys(data.instances);
+                    if (ids.length === 0) {
+                        list.innerHTML = '<p>No live instances discovered in ' + data.dir + ' yet.</p>';
+                        return;
+                    }
+                    let html = '<ul style="padding-left: 18px; margin: 10px 0;">';
+                    ids.forEach(id => {
+                        const inst = data.instances[id];
+                        html += '<li><strong>' + (id || '?') + '</strong> — <code>' + (inst.url || '') + '</code>' +
+                                (inst.ready ? ' <span style="color:#28a745;">READY</span>' : ' <span style="color:#dc3545;">OFFLINE</span>') +
+                                '</li>';
+                    });
+                    html += '</ul>';
+                    html += '<div><strong>User routing:</strong></div><ul style="padding-left: 18px; margin: 4px 0;">';
+                    Object.entries(data.users).forEach(([user, u]) => {
+                        const direct = u.resolved !== u.configured;
+                        html += '<li>' + user + ': ' + u.configured +
+                                (direct ? ' → <code>' + u.resolved + '</code>' : '') + '</li>';
+                    });
+                    html += '</ul>';
+                    list.innerHTML = html;
+                })
+                .catch(() => {
+                    document.getElementById('instancesList').innerHTML = '<p>Could not load instance list.</p>';
+                });
+        }
+
         function saveGlobalNginxAuth() {
             const globalAuth = {
                 enabled: document.getElementById('globalNginxEnabled').checked,
@@ -1305,6 +1448,44 @@
                 } else {
                     messageDiv.innerHTML = '<div style="color: #dc3545;">' + data.error + '</div>';
                 }
+            });
+        }
+
+        // LLM UI (llama.cpp) Settings Functions
+        function loadLlmUiSettings() {
+            fetch('/admin/api/llm-ui')
+                .then(r => r.json())
+                .then(data => {
+                    document.getElementById('llmUiEnabled').checked = !!data.enabled;
+                    document.getElementById('llmUiUrl').value = data.url || '';
+                })
+                .catch(err => console.error('LLM UI load error:', err));
+        }
+
+        function saveLlmUiSettings() {
+            const enabled = document.getElementById('llmUiEnabled').checked;
+            const url = document.getElementById('llmUiUrl').value.trim();
+            const messageDiv = document.getElementById('llmUiMessage');
+
+            fetch('/admin/api/llm-ui', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({
+                    enabled: enabled,
+                    url: url
+                })
+            })
+            .then(r => r.json())
+            .then(data => {
+                if (data.success) {
+                    messageDiv.innerHTML = '<div style="color: #28a745;">' + data.message + '</div>';
+                    showSaveNotification();
+                } else {
+                    messageDiv.innerHTML = '<div style="color: #dc3545;">' + data.error + '</div>';
+                }
+            })
+            .catch(err => {
+                messageDiv.innerHTML = '<div style="color: #dc3545;">' + err + '</div>';
             });
         }
 
@@ -2258,6 +2439,7 @@
         loadStatus();
         loadUsers();
         loadServerSettings();
+        loadLlmUiSettings();
         loadWorkflowSettings();
         setInterval(loadStatus, 5000); // Refresh every 5 seconds
     </script>

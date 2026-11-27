@@ -139,6 +139,21 @@ SESSION_MODALS_HTML = """
 </div>
 """
 
+DISCONNECT_MODAL_HTML = """
+<div id="comfyDisconnectModal" class="comfy-disconnect-modal">
+    <div class="comfy-disconnect-modal-content">
+        <div class="comfy-disconnect-icon">&#9888;&#65039;</div>
+        <h2>Disconnected!</h2>
+        <p>Please wait a moment for the connection to return (or to reestablish).</p>
+        <div class="comfy-disconnect-spinner"></div>
+        <div style="margin-top: 15px;">
+            <a href="/logout" style="background: #dc3545; color: white; border: none; padding: 10px 24px; border-radius: 5px; cursor: pointer; text-decoration: none; display: inline-block; font-size: 14px; font-weight: bold;">Logout</a>
+        </div>
+        <div class="comfy-disconnect-footer">If you restarted ComfyUI, we recommend you refresh the page in the browser.</div>
+    </div>
+</div>
+"""
+
 WORKFLOW_BROWSER_HTML = """
 <div id="workflowBrowserModal" class="wf-modal">
     <div class="wf-modal-content">
@@ -179,6 +194,9 @@ WORKFLOW_BROWSER_HTML = """
 # === CONFIGURARE ===
 CHUNK_SIZE = 64 * 1024  # 64KB chunks pentru streaming
 MAX_BUFFER_SIZE = 1024 * 1024 * 1024  # 1GB pentru fișiere mari
+WEBDAV_MAX_TRANSFER = 8 * 1024 ** 4
+WEBDAV_UPLOAD_QUEUE_SIZE = 8
+WEBDAV_UPLOAD_METHODS = ("PUT", "POST", "PATCH")
 MAX_CLIENTS = 100  # Număr maxim de conexiuni concurente
 
 # === LOGGING ===
@@ -187,6 +205,25 @@ log = logging.getLogger("AUTH")
 
 # === CONFIGURARE ASYNC CLIENT ===
 tornado.httpclient.AsyncHTTPClient.configure(None, max_buffer_size=MAX_BUFFER_SIZE, max_body_size=MAX_BUFFER_SIZE)
+
+_WEBDAV_HTTP_CLIENT = None
+
+
+def get_webdav_http_client():
+    """Client separat pentru WebDAV, cu limite de transfer mult mai mari.
+
+    Clientul global e configurat la 1GB (pentru restul aplicației); WebDAV-ul
+    trebuie să poată muta fișiere oricât de mari, deci folosește o instanță
+    dedicată, creată lazy pe IOLoop-ul curent.
+    """
+    global _WEBDAV_HTTP_CLIENT
+    if _WEBDAV_HTTP_CLIENT is None:
+        _WEBDAV_HTTP_CLIENT = tornado.httpclient.AsyncHTTPClient(
+            force_instance=True,
+            max_body_size=WEBDAV_MAX_TRANSFER,
+            max_buffer_size=WEBDAV_MAX_TRANSFER,
+        )
+    return _WEBDAV_HTTP_CLIENT
 
 # === CONFIGURARE ===
 CONFIG_FILE = "comfyui_auth_config.json"
@@ -232,6 +269,16 @@ DEFAULT_CONFIG = {
         "enabled": False,
         "username": "",
         "password": ""
+    },
+    "auto_enroll": {
+        "enabled": False,
+        "dir": "/data/comfy-python/comfy_instances",
+        "scan_interval": 10,
+        "ttl": 90
+    },
+    "llm_ui": {
+        "enabled": False,
+        "url": ""
     }
 }
 
@@ -350,6 +397,22 @@ if not os.path.exists(CHAT_FILES_DIR):
 sessions = {}
 admin_sessions = {}
 DEFAULT_SESSION_TIMEOUT = 3600
+
+# === REAPER DE SESIUNI (serverul închide sesiunile expirate singur) ===
+# cleanup_sessions() exista dar nu era apelat de nicăieri: o sesiune rămânea
+# în `sessions` și își ținea contorul `instances` ocupat până când venea o
+# cerere pe o rută care verifică expirarea (/check-session, proxy) sau până
+# la restart. Când sesiunea stătea deschisă pe pagina ComfyUI, WS-ul proxy
+# ținea requestul viu, iar slotul rămânea ocupat fără ca browserul să fie
+# deconectat. Reaperul de mai jos închide sesiunile expirat la timp,
+# eliberează contorul și deconectează clientul.
+SESSION_SWEEP_INTERVAL = 15          # secunde între două sweep-uri
+SESSION_REAPER_STARTED = False
+SESSION_REAPER_LOCK = threading.Lock()
+SESSION_EXPIRED_TTL = 600             # cât timp ținem semnalul de expirare
+EXPIRED_SESSIONS = {}                 # session_id -> {"at": ts, "user": nume}
+PROXY_WEBSOCKETS = {}                 # session_id -> set(MultiInstanceWebSocketProxy)
+MAIN_IOLOOP = None                    # IOLoop-ul principal, pentru close() din thread
 
 # Instanțe externe adăugate prin admin interface
 EXTERNAL_INSTANCES = {}
@@ -528,6 +591,156 @@ def list_user_workflows(username, alias=None):
         "user_directory": user_dir
     }
 
+# === ALIAS COMFYUI SESSION PERSISTENCE ===
+# ComfyUI keeps open workflow tabs and drafts only in the browser
+# (localStorage/sessionStorage). The auth server snapshots those keys per
+# alias so a logout/login with the same alias restores the working session.
+# The files live next to the workflows directory, on the persistent volume.
+ALIAS_SESSION_LOCK = threading.Lock()
+ALIAS_SESSION_EXACT_KEYS = {
+    "workflow",
+    "Comfy.PreviousWorkflow",
+    "Comfy.OpenWorkflowsPaths",
+    "Comfy.ActiveWorkflowIndex",
+}
+# Only workflow tabs/drafts, not ComfyUI preferences such as
+# Comfy.Workflow.Persist or Comfy.Workflow.AutoSave.
+ALIAS_SESSION_KEY_PREFIXES = (
+    "Comfy.Workflow.Draft",
+    "Comfy.Workflow.ActivePath",
+    "Comfy.Workflow.OpenPaths",
+    "Comfy.Workflow.LastActivePath",
+    "Comfy.Workflow.LastOpenPaths",
+)
+ALIAS_SESSION_MAX_ENTRIES = 500
+ALIAS_SESSION_MAX_KEY_LENGTH = 300
+ALIAS_SESSION_MAX_VALUE_BYTES = 2 * 1024 * 1024
+ALIAS_SESSION_MAX_TOTAL_BYTES = 4 * 1024 * 1024
+
+
+def alias_session_dir():
+    root = os.path.dirname(os.path.realpath(WORKFLOW_ROOT_DIR))
+    return os.path.join(root, "alias_sessions")
+
+
+def alias_session_filename(alias):
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", alias).strip("._-")[:48] or "alias"
+    digest = hashlib.sha256(alias.encode("utf-8")).hexdigest()[:12]
+    return f"{safe}-{digest}.json"
+
+
+def alias_session_path(alias):
+    return os.path.join(alias_session_dir(), alias_session_filename(alias))
+
+
+def is_alias_session_key(key):
+    if not isinstance(key, str) or not key:
+        return False
+    if len(key) > ALIAS_SESSION_MAX_KEY_LENGTH or "\x00" in key:
+        return False
+    if key in ALIAS_SESSION_EXACT_KEYS:
+        return True
+    return any(key.startswith(prefix) for prefix in ALIAS_SESSION_KEY_PREFIXES)
+
+
+def validate_alias_session_data(data, label="data"):
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} must be an object")
+    if len(data) > ALIAS_SESSION_MAX_ENTRIES:
+        raise ValueError(f"{label} has too many entries")
+    clean = {}
+    total = 0
+    for key, value in data.items():
+        if not is_alias_session_key(key):
+            raise ValueError(f"unsupported key in {label}")
+        if not isinstance(value, str):
+            raise ValueError(f"value for {label} key must be a string")
+        size = len(value.encode("utf-8"))
+        if size > ALIAS_SESSION_MAX_VALUE_BYTES:
+            raise ValueError(f"value too large in {label}")
+        total += size
+        if total > ALIAS_SESSION_MAX_TOTAL_BYTES:
+            raise ValueError(f"{label} is too large")
+        clean[key] = value
+    return clean
+
+
+def save_alias_session(alias, username, data, session_data=None):
+    session_data = validate_alias_session_data(session_data or {}, "session_data")
+    data = validate_alias_session_data(data, "data")
+    payload = {
+        "version": 1,
+        "alias": alias,
+        "saved_by": username,
+        "updated_at": time.time(),
+        "data": data,
+        "session_data": session_data,
+    }
+    directory = alias_session_dir()
+    path = alias_session_path(alias)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    with ALIAS_SESSION_LOCK:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, path)
+        finally:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+    return payload
+
+
+def load_alias_session(alias):
+    path = alias_session_path(alias)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        log.warning(f"Could not read alias session for {alias!r}: {exc}")
+        return None
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        log.warning(f"Ignoring alias session for {alias!r}: unsupported format")
+        return None
+    try:
+        data = validate_alias_session_data(payload.get("data", {}), "data")
+        session_data = validate_alias_session_data(
+            payload.get("session_data", {}), "session_data"
+        )
+    except ValueError as exc:
+        log.warning(f"Ignoring alias session for {alias!r}: {exc}")
+        return None
+    return {
+        "alias": payload.get("alias", alias),
+        "updated_at": payload.get("updated_at", 0),
+        "data": data,
+        "session_data": session_data,
+    }
+
+
+def json_for_html_script(value):
+    # Prevent a stored value from closing the injected <script> tag.
+    return (
+        json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
 # Încarcă configurația din fișier sau folosește cea implicită
 def load_config():
     global WORKFLOW_ROOT_DIR, AUTH_PORT, ADMIN_PORT
@@ -562,7 +775,18 @@ def load_config():
             "username": "",
             "password": ""
         }
-    
+
+    if "auto_enroll" not in config:
+        config["auto_enroll"] = {
+            "enabled": False,
+            "dir": "/data/comfy-python/comfy_instances",
+            "scan_interval": 10,
+            "ttl": 90
+        }
+
+    if "llm_ui" not in config:
+        config["llm_ui"] = {"enabled": False, "url": ""}
+
     config = upgrade_passwords(config)
     
     # Migrare automată: dacă workflow_root e o cale veche, o actualizăm la calea relativă curentă
@@ -602,6 +826,8 @@ def save_config():
             "admin": ADMIN_CONFIG,
             "workflow_root": WORKFLOW_ROOT_DIR,
             "global_nginx_auth": GLOBAL_NGINX_AUTH,
+            "auto_enroll": config.get("auto_enroll", {}),
+            "llm_ui": LLM_UI,
             "cookie_secret": config.get("cookie_secret"),
             "aliases": ALIASES
         }
@@ -627,15 +853,120 @@ def cleanup_stuck_sessions():
     
     log.info("✓ Cleaned up stuck sessions and reset instance counts")
 
+# === AUTO-ENROLL REGISTRY (instanțe ComfyUI auto-descoperite din volumul partajat) ===
+DEFAULT_INSTANCE_DIR = "/data/comfy-python/comfy_instances"
+
+INSTANCE_REGISTRY = {}
+ENROLL_LOCK = threading.Lock()
+ENROLL_MONITOR_STARTED = False
+
+
+def auto_enroll_config():
+    return config.get("auto_enroll", {}) or {}
+
+
+def scan_instances():
+    """Scanează fișierele de anunț scrise de instanțele ComfyUI și
+    actualizează registrul + starea de ready pentru URL-urile directe."""
+    conf = auto_enroll_config()
+    instance_dir = conf.get("dir", DEFAULT_INSTANCE_DIR)
+    ttl = float(conf.get("ttl", 90))
+    now = time.time()
+
+    try:
+        names = os.listdir(instance_dir)
+    except OSError:
+        return
+
+    fresh = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(instance_dir, name)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not data.get("id"):
+            continue
+        if now - float(data.get("last_seen", 0)) > ttl:
+            continue
+        if data.get("ip"):
+            data["url"] = f"http://{data['ip']}:{data.get('port', 8188)}"
+            fresh.append(data)
+
+    with ENROLL_LOCK:
+        active_ids = {d["id"] for d in fresh}
+        for inst_id in set(INSTANCE_REGISTRY) - active_ids:
+            entry = INSTANCE_REGISTRY.pop(inst_id)
+            comfy_instances_ready.pop(entry.get("url"), None)
+            log.info(f"[enroll] instance {inst_id} expired ({entry.get('url')})")
+        for data in fresh:
+            INSTANCE_REGISTRY[data["id"]] = data
+
+    # Verificare reală a reachability-ului pentru instanțele live
+    for data in fresh:
+        url = data["url"]
+        try:
+            ready = requests.get(f"{url}/", timeout=5).status_code == 200
+        except Exception:
+            ready = False
+        if comfy_instances_ready.get(url) != ready:
+            state = "READY" if ready else "OFFLINE"
+            log.info(f"[enroll] ComfyUI {data['id']} at {url} is now {state}")
+        comfy_instances_ready[url] = ready
+
+
+def enroll_monitor_loop(interval):
+    while True:
+        try:
+            scan_instances()
+        except Exception as exc:
+            log.error(f"[enroll] scan error: {exc}")
+        time.sleep(interval)
+
+
+def start_enroll_monitor():
+    global ENROLL_MONITOR_STARTED
+    conf = auto_enroll_config()
+    if ENROLL_MONITOR_STARTED:
+        return
+    interval = max(int(conf.get("scan_interval", 10)), 2)
+    instance_dir = conf.get("dir", DEFAULT_INSTANCE_DIR)
+    threading.Thread(target=enroll_monitor_loop, args=(interval,), daemon=True).start()
+    ENROLL_MONITOR_STARTED = True
+    log.info(f"✓ Auto-enroll monitor started, scanning {instance_dir} every {interval}s")
+
+
+def resolve_user_comfy_url(user_data):
+    """Returnează URL-ul direct al instanței (IP:port) când există o instanță
+    live care corespunde config-ului userului, altfel URL-ul configurat."""
+    configured = user_data.get("comfy_url", "http://127.0.0.1:8188")
+    host = urlparse(configured).hostname
+    if not host:
+        return configured
+    host = host.lower()
+    with ENROLL_LOCK:
+        for inst_id, data in INSTANCE_REGISTRY.items():
+            ingress = (data.get("ingress") or "").lower()
+            if host == inst_id.lower() or (ingress and host == ingress):
+                return data.get("url", configured)
+    return configured
+
 # Încarcă configurația inițială
 config = load_config()
 load_usage_stats()
 USERS = config["users"]
 ADMIN_CONFIG = config["admin"]
 GLOBAL_NGINX_AUTH = config.get("global_nginx_auth", {"enabled": False, "username": "", "password": ""})
+# Setare globala pentru interfata LLM (llama.cpp / llama-server), servita pe
+# ruta separata /llm/ (proxy independent de instanțele ComfyUI)
+LLM_UI = config.get("llm_ui", {"enabled": False, "url": ""})
 
 save_config()
 cleanup_stuck_sessions()
+start_enroll_monitor()
 
 # === FUNCȚII UTILITARE ===
 def get_local_ip():
@@ -680,13 +1011,19 @@ def initialize_instances():
 # === VERIFICARE INSTANȚE ===
 def check_comfy_ready():
     for user_data in USERS.values():
-        threading.Thread(target=check_single_instance, args=(user_data["comfy_url"], user_data.get("nginx_auth", {})), daemon=True).start()
+        threading.Thread(target=check_single_instance, args=(user_data,), daemon=True).start()
 
-def check_single_instance(comfy_url, nginx_auth=None):
+def check_single_instance(user_data):
     global comfy_instances_ready
-    log.info(f"Starting continuous health monitoring for ComfyUI: {comfy_url}")
+    nginx_auth = user_data.get("nginx_auth", {})
+    monitored_url = None
 
     while True:
+        comfy_url = resolve_user_comfy_url(user_data)
+        if comfy_url != monitored_url:
+            monitored_url = comfy_url
+            log.info(f"Starting continuous health monitoring for ComfyUI: {comfy_url}")
+
         try:
             headers = {}
             
@@ -699,44 +1036,173 @@ def check_single_instance(comfy_url, nginx_auth=None):
                 encoded_auth = base64.b64encode(auth_string.encode()).decode()
                 headers['Authorization'] = f"Basic {encoded_auth}"
             
-            r = requests.get(f"{comfy_url}/", timeout=5, headers=headers)
-            if r.status_code in [200, 401]:
-                if not comfy_instances_ready.get(comfy_url):
-                    log.info(f"✓ ComfyUI instance {comfy_url} is now READY!")
-                comfy_instances_ready[comfy_url] = True
-            else:
-                if comfy_instances_ready.get(comfy_url):
-                    log.warning(f"! ComfyUI instance {comfy_url} returned status {r.status_code}")
-                comfy_instances_ready[comfy_url] = False
-        except Exception as e:
-            if comfy_instances_ready.get(comfy_url, False):
-                log.error(f"! ComfyUI instance {comfy_url} is now OFFLINE: {str(e)}")
+            # /system_stats este endpoint-ul oficial de health (folosit și de Docker
+            # HEALTHCHECK). Răspunde rapid chiar și în timpul unui job greu, spre
+            # deosebire de GET / care poate întârzia la încărcarea modelelor.
+            r = requests.get(f"{comfy_url}/system_stats", timeout=3, headers=headers)
+            ready = r.status_code in [200, 401]
+        except Exception:
+            ready = False
+
+        was_ready = comfy_instances_ready.get(comfy_url, False)
+        if ready:
+            if not was_ready:
+                log.info(f"✓ ComfyUI instance {comfy_url} is now READY! Re-syncing queue...")
+                # Guardian-ul restaurează joburi direct în /queue (fără să treacă
+                # prin proxy), deci re-înregistrăm active_jobs pentru monitoring.
+                resync_active_jobs(comfy_url)
+            comfy_instances_ready[comfy_url] = True
+        elif was_ready:
+            log.error(f"! ComfyUI instance {comfy_url} is now OFFLINE")
+            comfy_instances_ready[comfy_url] = False
+        else:
             comfy_instances_ready[comfy_url] = False
 
-        time.sleep(60)
+        time.sleep(5)
+
+def resync_active_jobs(comfy_url):
+    """Re-înregistrează în USAGE_STATS job-urile care sunt în coada ComfyUI, dar care
+    nu au trecut prin proxy (ex: restore din comfyui_queue.json făcut de guardian
+    după un restart). Marchează drept finalizate job-urile urmărite care au dispărut
+    din coadă."""
+    try:
+        user = None
+        target = comfy_url.rstrip('/')
+        for uname, udata in USERS.items():
+            if resolve_user_comfy_url(udata).rstrip('/') == target:
+                user = uname
+                break
+        if not user:
+            return
+
+        headers = {}
+        add_nginx_auth_headers(headers, user)
+
+        r = requests.get(f"{comfy_url}/queue", timeout=5, headers=headers)
+        if r.status_code != 200:
+            return
+        data = r.json()
+
+        active_now = set()
+        for bucket in ("queue_running", "queue_pending"):
+            for item in data.get(bucket, []) or []:
+                # Structura unui item din /queue: [number, prompt_id, prompt, extra_data]
+                if isinstance(item, (list, tuple)) and len(item) > 1 and item[1]:
+                    active_now.add(item[1])
+
+        for pid in active_now:
+            if pid not in USAGE_STATS["active_jobs"]:
+                record_job_start(user, pid, comfy_url)
+                log.info(f"Active job re-synced after restart: {pid} for user {user}")
+
+        for pid in [p for p, job in USAGE_STATS["active_jobs"].items()
+                    if job.get("server", "").rstrip('/') == target]:
+            if pid not in active_now:
+                record_job_end(pid)
+    except Exception as e:
+        log.warning(f"resync_active_jobs failed for {comfy_url}: {e}")
 
 # === MANAGEMENT SESIUNI ===
+def session_expired(session_data, now=None):
+    """True dacă sesiunea a depășit session_timeout-ul utilizatorului."""
+    if not session_data:
+        return False
+    user_timeout = USERS.get(session_data.get("user"), {}).get("session_timeout", 60)
+    if user_timeout <= 0:
+        return False
+    return (now or time.time()) - session_data.get("created", 0) > user_timeout * 60
+
+def _close_websockets(session_id, code, reason):
+    """Deconectează WebSocket-urile unei sesiuni (chat + proxy ComfyUI).
+    Handler-ele Tornado trăiesc pe IOLoop, deci din thread-ul reaperului
+    trebuie programate pe loop, nu apelate direct."""
+    def _close():
+        count = 0
+        for registry in (USER_CHAT_WEBSOCKETS, PROXY_WEBSOCKETS):
+            for ws in list(registry.get(session_id, ())):
+                try:
+                    ws.close(code=code, reason=reason)
+                    count += 1
+                except Exception:
+                    pass
+        if count:
+            log.info(f"[sessions] closed {count} websocket(s) for session {session_id}")
+
+    loop = MAIN_IOLOOP
+    if loop is None:
+        log.warning("[sessions] no IOLoop captured yet, websockets of this session stay open")
+        return
+    try:
+        loop.add_callback(_close)
+    except Exception as exc:
+        log.warning(f"[sessions] could not schedule websocket close for {session_id}: {exc}")
+
+def expire_session(session_id, reason="expired"):
+    """Închide o sesiune: eliberează contorul de instanțe, deconectează
+    clientul și marchează sesiunea ca expirată, ca browserul care mai ține
+    cookie-ul să primească răspuns clar de la /check-session.
+    Single source of truth pentru expirare — folosit de reaper, de
+    /check-session și de proxy. Returns True dacă sesiunea exista."""
+    session_data = sessions.pop(session_id, None)
+    if not session_data:
+        return False
+
+    username = session_data.get("user")
+    if username in USERS:
+        USERS[username]["instances"] = max(0, USERS[username]["instances"] - 1)
+    _close_websockets(session_id, 4003, f"session_{reason}")
+    record_session_end(session_id)
+    clear_user_first_session(session_id)
+    EXPIRED_SESSIONS[session_id] = {"at": time.time(), "user": username}
+    renumber_session_indices(username)
+    log.info(f"[sessions] session {session_id} ended ({reason}) for user {username}")
+    return True
+
 def cleanup_sessions():
-    current_time = time.time()
-    expired_sessions = []
-    
-    for session_id, session_data in sessions.items():
-        username = session_data["user"]
-        user_timeout = USERS.get(username, {}).get("session_timeout", 60)
-        
-        if user_timeout > 0:
-            timeout_seconds = user_timeout * 60
-            if current_time - session_data["created"] > timeout_seconds:
-                expired_sessions.append(session_id)
-                if username in USERS:
-                    USERS[username]["instances"] = max(0, USERS[username]["instances"] - 1)
-    
-    for session_id in expired_sessions:
-        username = sessions[session_id]["user"]
-        record_session_end(session_id)
-        clear_user_first_session(session_id)
-        del sessions[session_id]
-        renumber_session_indices(username)
+    """Expiră sesiunile care au depășit timeout-ul. Se apelează periodic din
+    thread-ul reaperului, ca serverul să închidă sesiunile singur, fără să
+    depindă de o cerere din browser. Returns lista session_id-urilor expirate."""
+    if not SESSION_REAPER_LOCK.acquire(blocking=False):
+        return []
+    try:
+        now = time.time()
+        # snapshot: request-urile modifică `sessions` concurent, deci nu
+        # iterăm direct peste dict (ar arunca RuntimeError)
+        expired = [sid for sid, data in list(sessions.items()) if session_expired(data, now)]
+        for session_id in expired:
+            expire_session(session_id, reason="expired")
+        if expired:
+            save_config()
+            log.info(f"[sessions] reaped {len(expired)} expired session(s)")
+        # la fiecare sweep, nu doar după expirări: altfel marcajele necitite
+        # de client ar rămâne în memorie la nesfârșit
+        prune_expired_markers()
+        return expired
+    finally:
+        SESSION_REAPER_LOCK.release()
+
+def prune_expired_markers():
+    """Curăță marcajele de expirare pe care niciun client nu le-a citit."""
+    cutoff = time.time() - SESSION_EXPIRED_TTL
+    for session_id, marker in list(EXPIRED_SESSIONS.items()):
+        if marker.get("at", 0) < cutoff:
+            del EXPIRED_SESSIONS[session_id]
+
+def session_reaper_loop(interval):
+    while True:
+        time.sleep(interval)
+        try:
+            cleanup_sessions()
+        except Exception as exc:
+            log.error(f"[sessions] reaper error: {exc}", exc_info=True)
+
+def start_session_reaper():
+    global SESSION_REAPER_STARTED
+    if SESSION_REAPER_STARTED:
+        return
+    threading.Thread(target=session_reaper_loop, args=(SESSION_SWEEP_INTERVAL,), daemon=True).start()
+    SESSION_REAPER_STARTED = True
+    log.info(f"✓ Session reaper started, expiring stale sessions every {SESSION_SWEEP_INTERVAL}s")
 
 def create_session(user, alias=None):
     import uuid
@@ -745,7 +1211,7 @@ def create_session(user, alias=None):
     max_index = max((s["session_index"] for s in user_sessions), default=0)
     sessions[session_id] = {
         "user": user,
-        "comfy_url": USERS[user]["comfy_url"],
+        "comfy_url": resolve_user_comfy_url(USERS[user]),
         "created": time.time(),
         "session_index": max_index + 1,
         "alias": alias or "",
@@ -1050,7 +1516,7 @@ class UserStatusHandler(BaseHandler):
                 "username": username,
                 "instances": user_data["instances"],
                 "max_instances": user_data["max_instances"],
-                "ready": comfy_instances_ready.get(user_data["comfy_url"], False),
+                "ready": comfy_instances_ready.get(resolve_user_comfy_url(user_data), False),
                 "enabled": user_data.get("enabled", True),
                 "nginx_auth": user_data.get("nginx_auth", {"enabled": False}),
                 "locked": username in LOCKED_USERS,
@@ -1140,6 +1606,87 @@ class LogoutHandler(BaseHandler):
         
         self.clear_cookie("session_id", path="/")
         self.render("logout.html", about_modal=ABOUT_DRAWER_HTML)
+
+# === ALIAS SESSION HANDLERS ===
+class AliasSessionSaveHandler(BaseHandler):
+    def post(self):
+        if not is_authenticated(self):
+            self.set_status(401)
+            self.write({"success": False, "error": "Not authenticated"})
+            return
+
+        session_data = get_session(self.current_user)
+        alias = (session_data or {}).get("alias", "").strip()
+        if not alias:
+            self.set_status(400)
+            self.write({"success": False, "error": "Session has no alias"})
+            return
+
+        try:
+            payload = json.loads(self.request.body or b"{}")
+        except Exception as exc:
+            self.set_status(400)
+            self.write({"success": False, "error": f"Invalid JSON: {exc}"})
+            return
+
+        if not isinstance(payload, dict):
+            self.set_status(400)
+            self.write({"success": False, "error": "Payload must be an object"})
+            return
+
+        try:
+            saved = save_alias_session(
+                alias,
+                session_data.get("user", ""),
+                payload.get("data", {}),
+                payload.get("session_data", {}),
+            )
+        except ValueError as exc:
+            self.set_status(400)
+            self.write({"success": False, "error": str(exc)})
+            return
+        except Exception as exc:
+            log.error(f"Error saving alias session for {alias!r}: {exc}", exc_info=True)
+            self.set_status(500)
+            self.write({"success": False, "error": "Could not save alias session"})
+            return
+
+        log.info(
+            f"Alias session saved for {alias!r} "
+            f"({len(saved['data'])} local + {len(saved['session_data'])} session keys)"
+        )
+        self.set_header("Content-Type", "application/json")
+        self.write({
+            "success": True,
+            "alias": alias,
+            "keys": len(saved["data"]) + len(saved["session_data"]),
+        })
+
+
+class AliasSessionLoadHandler(BaseHandler):
+    def get(self):
+        if not is_authenticated(self):
+            self.set_status(401)
+            self.write({"success": False, "error": "Not authenticated"})
+            return
+
+        session_data = get_session(self.current_user)
+        alias = (session_data or {}).get("alias", "").strip()
+        if not alias:
+            self.set_status(400)
+            self.write({"success": False, "error": "Session has no alias"})
+            return
+
+        snapshot = load_alias_session(alias)
+        self.set_header("Content-Type", "application/json")
+        self.write({
+            "success": True,
+            "alias": alias,
+            "updated_at": (snapshot or {}).get("updated_at", 0),
+            "data": (snapshot or {}).get("data", {}),
+            "session_data": (snapshot or {}).get("session_data", {}),
+        })
+
 
 # === WORKFLOW HANDLERS ===
 class WorkflowListHandler(BaseHandler):
@@ -1851,6 +2398,15 @@ class SessionCheckHandler(BaseHandler):
         # We need to check if it's a forced logout even if it's not in the sessions dict anymore
         # because current_user might still return the old session_id from cookie
 
+        # Sesiune expirată de reaper (sau de un sweep anterior): clientul încă
+        # ține cookie-ul, deci îi răspundem clar ca să redirect-eze la /logout.
+        # Clientul (main.js) are deja ramura `status === 'session_expired'`.
+        if session_id in EXPIRED_SESSIONS:
+            marker = EXPIRED_SESSIONS.pop(session_id, None) or {}
+            self.clear_cookie("session_id", path="/")
+            self.write({"status": "session_expired", "user": marker.get("user")})
+            return
+
         session_data = get_session(session_id)
         if session_data:
             username = session_data["user"]
@@ -1868,16 +2424,25 @@ class SessionCheckHandler(BaseHandler):
                     })
                     return
                 elif time_remaining <= 0:
-                    if username in USERS:
-                        USERS[username]["instances"] = max(0, USERS[username]["instances"] - 1)
-                    clear_user_first_session(session_id)
-                    del sessions[session_id]
-                    renumber_session_indices(username)
+                    # Expirarea trece prin expire_session(), ca reaperul,
+                    # proxy-ul și acest handler să elibereze contorul și să
+                    # deconecteze clientul exact o singură dată.
+                    expire_session(session_id, reason="expired")
                     self.clear_cookie("session_id", path="/")
-                    self.render("session_expired.html", about_modal=ABOUT_DRAWER_HTML)
+                    # Endpoint JSON: clientul face response.json() și, dacă
+                    # primi HTML, parse-ul arunca și browserul rămâne agățat
+                    # pe o sesiune moartă. Doar navigarea directă primește
+                    # pagina de expirare.
+                    if "application/json" in self.request.headers.get("Accept", "") or \
+                            "text/html" not in self.request.headers.get("Accept", ""):
+                        self.write({"status": "session_expired", "user": username})
+                    else:
+                        self.render("session_expired.html", about_modal=ABOUT_DRAWER_HTML)
                     return
             
             concurrent_sessions = [sid for sid, sdata in sessions.items() if sdata["user"] == username]
+            user_data = USERS.get(username)
+            resolved_url = resolve_user_comfy_url(user_data) if user_data else session_data.get("comfy_url", "")
             self.write({
                 "status": "authenticated", 
                 "user": username, 
@@ -1885,6 +2450,7 @@ class SessionCheckHandler(BaseHandler):
                 "session_index": session_data.get("session_index", 1),
                 "alias": session_data.get("alias", ""),
                 "has_concurrent_sessions": len(concurrent_sessions) > 1,
+                "ready": comfy_instances_ready.get(resolved_url, False),
                 "handover_lock_available": is_handover_lock_available(session_data, session_id)
             })
         else:
@@ -2153,7 +2719,7 @@ class AdminStatusHandler(BaseHandler):
                 "max_instances": user_data["max_instances"],
                 "session_timeout": user_data.get("session_timeout", 60),
                 "comfy_url": user_data["comfy_url"],
-                "ready": comfy_instances_ready.get(user_data["comfy_url"], False),
+                "ready": comfy_instances_ready.get(resolve_user_comfy_url(user_data), False),
                 "enabled": user_data.get("enabled", True),
                 "nginx_auth": user_data.get("nginx_auth", {"enabled": False}),
                 "unread_count": unread_count
@@ -2196,6 +2762,7 @@ class AdminSessionsHandler(BaseHandler):
                 "session_id": session_id,
                 "user": session_data["user"],
                 "comfy_url": session_data["comfy_url"],
+                "alias": session_data.get("alias", ""),
                 "created": datetime.fromtimestamp(session_data["created"]).strftime("%Y-%m-%d %H:%M:%S"),
                 "remaining_time": remaining_text
             })
@@ -2257,10 +2824,11 @@ class AdminUsersHandler(BaseHandler):
                 })
             }
             
-            comfy_url = USERS[username]["comfy_url"]
-            if comfy_url not in comfy_instances_ready:
-                comfy_instances_ready[comfy_url] = False
-                threading.Thread(target=check_single_instance, args=(comfy_url, USERS[username]["nginx_auth"]), daemon=True).start()
+            user_data = USERS[username]
+            resolved_url = resolve_user_comfy_url(user_data)
+            if resolved_url not in comfy_instances_ready:
+                comfy_instances_ready[resolved_url] = False
+                threading.Thread(target=check_single_instance, args=(user_data,), daemon=True).start()
             
             log.info(f"Admin added user: {username}")
             
@@ -2324,10 +2892,10 @@ class AdminUsersHandler(BaseHandler):
                         session_data["comfy_url"] = user_data["comfy_url"]
                 migrate_user_stats(username, new_username)
             
-            comfy_url = user_data["comfy_url"]
-            if comfy_url not in comfy_instances_ready:
-                comfy_instances_ready[comfy_url] = False
-                threading.Thread(target=check_single_instance, args=(comfy_url, user_data["nginx_auth"]), daemon=True).start()
+            resolved_url = resolve_user_comfy_url(user_data)
+            if resolved_url not in comfy_instances_ready:
+                comfy_instances_ready[resolved_url] = False
+                threading.Thread(target=check_single_instance, args=(user_data,), daemon=True).start()
             
             log.info(f"Admin updated user: {username} -> {new_username}")
             
@@ -2374,6 +2942,74 @@ class AdminUsersHandler(BaseHandler):
             log.error(f"Error deleting user {username}: {e}")
             self.set_status(500)
             self.write({"success": False, "error": f"Internal server error: {str(e)}"})
+
+class AdminInstancesHandler(BaseHandler):
+    def get(self):
+        if not is_admin_authenticated(self):
+            self.set_status(401)
+            self.write({"error": "Not authenticated"})
+            return
+
+        self.set_header("Content-Type", "application/json")
+        with ENROLL_LOCK:
+            instances = {
+                inst_id: {
+                    "id": data.get("id"),
+                    "ip": data.get("ip"),
+                    "port": data.get("port"),
+                    "ingress": data.get("ingress", ""),
+                    "url": data.get("url"),
+                    "last_seen": data.get("last_seen"),
+                    "ready": comfy_instances_ready.get(data.get("url"), False),
+                }
+                for inst_id, data in INSTANCE_REGISTRY.items()
+            }
+        users = {
+            username: {
+                "configured": user_data.get("comfy_url"),
+                "resolved": resolve_user_comfy_url(user_data),
+            }
+            for username, user_data in USERS.items()
+        }
+        self.write({
+            "enabled": auto_enroll_config().get("enabled", False),
+            "dir": auto_enroll_config().get("dir", DEFAULT_INSTANCE_DIR),
+            "instances": instances,
+            "users": users,
+        })
+
+class AdminAutoEnrollHandler(BaseHandler):
+    def get(self):
+        if not is_admin_authenticated(self):
+            self.set_status(401)
+            self.write({"error": "Not authenticated"})
+            return
+
+        self.set_header("Content-Type", "application/json")
+        self.write(auto_enroll_config())
+
+    def post(self):
+        if not is_admin_authenticated(self):
+            self.set_status(401)
+            self.write({"error": "Not authenticated"})
+            return
+
+        try:
+            data = json.loads(self.request.body)
+        except json.JSONDecodeError:
+            self.set_status(400)
+            self.write({"success": False, "error": "Invalid JSON"})
+            return
+
+        conf = config.setdefault("auto_enroll", {})
+        for key in ("enabled", "dir", "scan_interval", "ttl"):
+            if key in data:
+                conf[key] = data[key]
+        config["auto_enroll"] = conf
+        save_config()
+        start_enroll_monitor()
+        log.info(f"Admin updated auto-enroll settings: {conf}")
+        self.write({"success": True, "config": conf})
 
 # === ADMIN NGINX AUTH HANDLERS ===
 class AdminNginxAuthGlobalHandler(BaseHandler):
@@ -2482,6 +3118,47 @@ class AdminServerSettingsHandler(BaseHandler):
             self.write({"success": True, "message": "Ports have been updated. Please restart the server."})
         except Exception as e:
             log.error(f"Error updating server ports: {e}")
+            self.set_status(500)
+            self.write({"success": False, "error": str(e)})
+
+class AdminLlmUiHandler(BaseHandler):
+    """Setarea llm_UI din panoul de admin: activare + URL-ul serverului
+    llama.cpp (llama-server) servit utilizatorilor pe ruta /llm/."""
+    def get(self):
+        if not is_admin_authenticated(self):
+            self.set_status(401)
+            return
+
+        self.set_header("Content-Type", "application/json")
+        self.write({
+            "enabled": bool(LLM_UI.get("enabled", False)),
+            "url": LLM_UI.get("url", "")
+        })
+
+    def post(self):
+        if not is_admin_authenticated(self):
+            self.set_status(401)
+            return
+
+        try:
+            data = json.loads(self.request.body)
+            global LLM_UI
+            enabled = bool(data.get("enabled", LLM_UI.get("enabled", False)))
+            url = (data.get("url", LLM_UI.get("url", "")) or "").strip().rstrip('/')
+
+            if url:
+                parsed = urlparse(url)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                    self.set_status(400)
+                    self.write({"success": False, "error": "URL invalid — folosește http:// sau https://"})
+                    return
+
+            LLM_UI = {"enabled": enabled, "url": url}
+            save_config()
+            log.info(f"Admin updated LLM UI settings: enabled={enabled}, url={url or '(gol)'}")
+            self.write({"success": True, "message": "LLM UI settings saved."})
+        except Exception as e:
+            log.error(f"Error updating LLM UI settings: {e}")
             self.set_status(500)
             self.write({"success": False, "error": str(e)})
 
@@ -2948,6 +3625,576 @@ class AdminBlockedUsersHandler(BaseHandler):
         self.set_status(204)
 
 # === PROXY HANDLER COMPLET CU RESCRIERE URL ===
+# === LLM UI (llama.cpp) — proxy separat pe ruta /llm/ ===
+# Nu are nicio legatura cu instantele ComfyUI: nu citeste comfy_url, nu
+# atinge comfy_instances_ready si nu injecteaza UI-ul ComfyUI. Activarea si
+# URL-ul target se fac din panoul de admin (setarea llm_UI).
+#
+# Interfata llama.cpp e servita de llama-server pe /; sub /llm/ calele
+# relative (./_app/..., ./v1/...) se rezolva corect, dar apelurile absolute
+# (/v1/models, /models/sse, /sw.js) ar lovi root-ul serverului de auth.
+# Shim-ul de mai jos le re-scrie la runtime catre prefixul /llm/
+# (fetch/XHR/WebSocket/EventSource/serviceWorker), indiferent de versiune.
+
+LLM_UI_SHIM_JS = """
+<script id="llm-proxy-shim">
+(function() {
+    if (window.__LLM_PROXY_SHIM__) return;
+    window.__LLM_PROXY_SHIM__ = true;
+    var P = '/llm', WS_P = '/llm-ws';
+    var KEEP = ['/llm/', '/llm', '/llm-ws/', '/llm-ws', '/static/', '/css/', '/js/', '/login', '/logout', '/favicon.ico'];
+    function isKept(p) {
+        for (var i = 0; i < KEEP.length; i++) {
+            var k = KEEP[i];
+            if (p === k || p === k.replace(/\\/+$/, '')) return true;
+            if (k.charAt(k.length - 1) === '/' && p.indexOf(k) === 0) return true;
+        }
+        return false;
+    }
+    function splitQuery(u) {
+        var qi = u.indexOf('?');
+        return qi >= 0 ? [u.slice(0, qi), u.slice(qi)] : [u, ''];
+    }
+    function fixPath(p, ws) {
+        if (!p || p === '/') return (ws ? WS_P : P) + '/';
+        if (p.charAt(0) !== '/') return p;
+        if (isKept(p)) return p;
+        return (ws ? WS_P : P) + p;
+    }
+    function fixHttp(u) {
+        try {
+            if (typeof u !== 'string') return u;
+            var m = u.match(/^(https?:\\/\\/)([^\\/?#]+)(.*)$/i);
+            if (m) {
+                if (m[2] === window.location.host) {
+                    var parts = splitQuery(m[3] || '/');
+                    return m[1] + m[2] + fixPath(parts[0]) + parts[1];
+                }
+                return u;
+            }
+            if (u.indexOf('/') === 0) {
+                var parts2 = splitQuery(u);
+                return fixPath(parts2[0]) + parts2[1];
+            }
+        } catch (e) {}
+        return u;
+    }
+    function fixWs(u) {
+        try {
+            if (typeof u !== 'string') return u;
+            var m = u.match(/^ws(s?):\\/\\/([^\\/?#]+)(.*)$/i);
+            if (m && m[2] === window.location.host) {
+                var proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+                var parts = splitQuery(m[3] || '/');
+                return proto + '//' + window.location.host + fixPath(parts[0], true) + parts[1];
+            }
+        } catch (e) {}
+        return u;
+    }
+    var of = window.fetch;
+    if (of) {
+        window.fetch = function(input, init) {
+            try {
+                if (typeof input === 'string') input = fixHttp(input);
+                else if (input && typeof input.url === 'string') input = new Request(fixHttp(input.url), input);
+            } catch (e) {}
+            return of.call(this, input, init);
+        };
+    }
+    try {
+        var xo = window.XMLHttpRequest.prototype.open;
+        window.XMLHttpRequest.prototype.open = function() {
+            try { if (typeof arguments[1] === 'string') arguments[1] = fixHttp(arguments[1]); } catch (e) {}
+            return xo.apply(this, arguments);
+        };
+    } catch (e) {}
+    try {
+        var oe = window.EventSource;
+        if (oe) {
+            function EsShim(url, init) {
+                try { url = fixHttp(url); } catch (e) {}
+                return init !== undefined ? new oe(url, init) : new oe(url);
+            }
+            EsShim.prototype = oe.prototype;
+            EsShim.CONNECTING = oe.CONNECTING;
+            EsShim.OPEN = oe.OPEN;
+            EsShim.CLOSED = oe.CLOSED;
+            window.EventSource = EsShim;
+        }
+    } catch (e) {}
+    try {
+        var ow = window.WebSocket;
+        if (ow) {
+            function WsShim(url, protocols) {
+                try { url = fixWs(url); } catch (e) {}
+                return protocols !== undefined ? new ow(url, protocols) : new ow(url);
+            }
+            WsShim.prototype = ow.prototype;
+            WsShim.CONNECTING = ow.CONNECTING;
+            WsShim.OPEN = ow.OPEN;
+            WsShim.CLOSING = ow.CLOSING;
+            WsShim.CLOSED = ow.CLOSED;
+            window.WebSocket = WsShim;
+        }
+    } catch (e) {}
+    try {
+        var sw = navigator.serviceWorker;
+        if (sw && sw.register) {
+            var origReg = sw.register;
+            sw.register = function(url, options) {
+                try { url = fixHttp(url); } catch (e) {}
+                return origReg.call(sw, url, options);
+            };
+        }
+    } catch (e) {}
+})();
+</script>
+"""
+
+class LlmUiProxyHandler(BaseHandler):
+    """Proxy HTTP pentru interfata llama.cpp (llama-server), pe ruta /llm/.
+
+    Suporta streaming (SSE pentru chat completions) si re-scrie URL-urile
+    absolute din pagina HTML catre prefixul /llm/. Fara gating pe
+    instantele ComfyUI: merge si pentru utilizatori fara comfy_url valid."""
+
+    MAX_BUFFER = 8 * 1024 * 1024
+
+    def set_default_headers(self):
+        origin = self.request.headers.get("Origin")
+        if origin:
+            self.set_header("Access-Control-Allow-Origin", origin)
+
+        self.set_header("Access-Control-Allow-Headers", "x-requested-with, content-type, authorization, x-forwarded-for, x-real-ip, x-forwarded-proto, x-forwarded-host, cookie, x-xsrftoken")
+        self.set_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH, HEAD")
+        self.set_header("Access-Control-Allow-Credentials", "true")
+
+    def _llm_url(self):
+        url = (LLM_UI.get("url") or "").strip()
+        return url.rstrip('/') if url else None
+
+    def _llm_available(self):
+        return bool(LLM_UI.get("enabled", False)) and bool(self._llm_url())
+
+    async def options(self, path=None):
+        self.set_status(204)
+        self.finish()
+
+    async def get(self, path=None):
+        # /llm fara slash (path None pe ruta /llm): redirect la /llm/ ca
+        # referintele relative (./_app, ./v1) sa se rezolve sub prefix.
+        # /llm/ (path gol pe ruta /llm/(.*)) serveste root-ul backend-ului.
+        if path is None:
+            self.redirect("/llm/")
+            return
+        await self._proxy("GET", path)
+
+    async def post(self, path=None):
+        await self._proxy("POST", path or "")
+
+    async def put(self, path=None):
+        await self._proxy("PUT", path or "")
+
+    async def delete(self, path=None):
+        await self._proxy("DELETE", path or "")
+
+    async def head(self, path=None):
+        await self._proxy("HEAD", path or "")
+
+    async def patch(self, path=None):
+        await self._proxy("PATCH", path or "")
+
+    def _rewrite_llm_html(self, content):
+        """Re-scrie URL-urile absolute din atributele src/href/action catre
+        /llm/ si injecteaza shim-ul de rewrite inainte de scripturile UI-ului."""
+        def replace_attr(match):
+            prefix, url, suffix = match.group(1), match.group(2), match.group(3)
+            if not url:
+                return match.group(0)
+            if url.startswith(('http://', 'https://', 'ws://', 'wss://', 'data:', 'blob:', '#', '//')):
+                return match.group(0)
+            if url.startswith(('/llm/', '/llm-ws/', '/static/', '/css/', '/js/', '/login', '/logout')):
+                return match.group(0)
+            if url.startswith('/'):
+                return prefix + '/llm' + url + suffix
+            return match.group(0)
+
+        for attr in ['src', 'href', 'action']:
+            content = re.sub(fr'({attr}=["\'])([^"\']*)(["\'])', replace_attr, content)
+
+        shim = "\n" + LLM_UI_SHIM_JS + "\n"
+        m = re.search(r'<head[^>]*>', content, re.IGNORECASE)
+        if m:
+            return content[:m.end()] + shim + content[m.end():]
+        m = re.search(r'<body[^>]*>', content, re.IGNORECASE)
+        if m:
+            return content[:m.end()] + shim + content[m.end():]
+        return shim + content
+
+    async def _respond_unavailable(self):
+        self.set_status(503)
+        self.set_header("Content-Type", "text/html; charset=utf-8")
+        self.write(
+            "<!DOCTYPE html><html><head><title>LLM UI indisponibil</title>"
+            "<style>body{font-family:'Segoe UI',Arial;text-align:center;margin-top:100px;background:#1a1a1a;color:#e0e0e0;}"
+            "a{color:#007bff;}</style></head><body>"
+            "<h2>LLM UI indisponibil</h2>"
+            "<p>Ruta /llm/ nu este activata sau nu are URL configurat in serverul de autentificare.</p>"
+            "<p><a href=\"/login\">Login</a> &nbsp;|&nbsp; <a href=\"/comfy/\">ComfyUI</a></p>"
+            "</body></html>"
+        )
+
+    async def _proxy(self, method, path):
+        session_id = self.current_user
+
+        if session_id and session_id in FORCED_LOGOUT_SESSIONS:
+            self.set_header("Content-Type", "text/html")
+            self.write("""
+            <html><body><script>
+            if (typeof openForcedLogoutModal === 'function') { openForcedLogoutModal(); }
+            else { window.location.href = '/logout'; }
+            </script></body></html>""")
+            return
+
+        if session_id:
+            session_data = get_session(session_id)
+            if session_data and session_expired(session_data):
+                expire_session(session_id, reason="expired")
+                self.clear_cookie("session_id", path="/")
+                self.render("session_expired.html", about_modal=ABOUT_DRAWER_HTML)
+                return
+            if not session_data and session_id in EXPIRED_SESSIONS:
+                EXPIRED_SESSIONS.pop(session_id, None)
+                self.clear_cookie("session_id", path="/")
+                self.render("session_expired.html", about_modal=ABOUT_DRAWER_HTML)
+                return
+
+        if not is_authenticated(self):
+            self.redirect("/login")
+            return
+
+        if not self._llm_available():
+            await self._respond_unavailable()
+            return
+
+        llm_url = self._llm_url()
+
+        raw_uri = self.request.uri
+        raw_path = raw_uri.split('?')[0]
+        if raw_path.startswith('/llm/'):
+            sub_path = '/' + raw_path[5:]
+        elif raw_path == '/llm':
+            sub_path = '/'
+        else:
+            sub_path = raw_path.lstrip('/')
+            sub_path = '/' + sub_path if sub_path else '/'
+
+        target_url = f"{llm_url}{sub_path}"
+        if self.request.query:
+            target_url += "?" + self.request.query
+
+        session_data = get_session(self.current_user)
+        username = session_data["user"] if session_data else "unknown"
+        log.info(f"LLM proxy: {method} {sub_path} for user {username} -> {target_url}")
+
+        headers = {}
+        exclude_headers = ['host', 'content-length', 'connection', 'keep-alive',
+                           'accept-encoding', 'content-encoding', 'transfer-encoding']
+        for header_name, header_value in self.request.headers.items():
+            if header_name.lower() not in exclude_headers:
+                headers[header_name] = header_value
+
+        parsed_target = urlparse(target_url)
+        headers['Host'] = parsed_target.netloc
+        if 'Origin' in headers:
+            headers['Origin'] = f"{parsed_target.scheme}://{parsed_target.netloc}"
+        if 'Referer' in headers:
+            ref_parsed = urlparse(headers['Referer'])
+            ref_path = ref_parsed.path
+            if ref_path.startswith('/llm/'):
+                ref_path = ref_path[5:]
+            elif ref_path == '/llm':
+                ref_path = '/'
+            headers['Referer'] = urlunparse((
+                parsed_target.scheme, parsed_target.netloc, ref_path,
+                ref_parsed.params, ref_parsed.query, ref_parsed.fragment
+            ))
+        headers['Sec-Fetch-Site'] = 'same-origin'
+        client_ip = self.get_client_ip()
+        headers['X-Forwarded-For'] = client_ip
+        headers['X-Forwarded-Proto'] = self.request.protocol
+        headers['X-Real-IP'] = client_ip
+
+        if 'Cookie' in headers:
+            cookies = headers['Cookie'].split('; ')
+            filtered = [c for c in cookies if not c.startswith(('session_id=', 'admin_session_id='))]
+            if filtered:
+                headers['Cookie'] = '; '.join(filtered)
+            else:
+                del headers['Cookie']
+
+        add_nginx_auth_headers(headers, username)
+
+        body = None
+        if method in ("POST", "PUT", "DELETE", "PATCH") and self.request.body:
+            body = self.request.body
+
+        # Raspunsul se primeste pe chunk-uri (streaming_callback). HTML-ul
+        # se bufereaza (decizia se ia in on_header, inainte de corp) pentru
+        # re-scriere; restul (SSE pentru chat completions, JSON, binary)
+        # se trimite la fiecare chunk.
+        state = {"content_type": "", "is_html": False, "buf": b"", "too_big": False}
+
+        def on_header(line):
+            try:
+                if line.lower().startswith("content-type:"):
+                    state["content_type"] = line.split(":", 1)[1].strip()
+                    state["is_html"] = 'text/html' in state["content_type"].lower()
+            except Exception:
+                pass
+
+        def on_chunk(chunk):
+            if not chunk:
+                return
+            if state["is_html"]:
+                if not state["too_big"]:
+                    state["buf"] += chunk
+                    if len(state["buf"]) > self.MAX_BUFFER:
+                        state["too_big"] = True
+            elif method != "HEAD":
+                try:
+                    self.write(chunk)
+                    tornado.ioloop.IOLoop.current().add_callback(self.flush)
+                except Exception:
+                    pass
+
+        client = tornado.httpclient.AsyncHTTPClient()
+        req = tornado.httpclient.HTTPRequest(
+            url=target_url,
+            method=method,
+            headers=headers,
+            body=body,
+            follow_redirects=False,
+            connect_timeout=15,
+            request_timeout=300,
+            streaming_callback=on_chunk,
+            header_callback=on_header,
+            validate_cert=False,
+            decompress_response=True,
+            allow_nonstandard_methods=True
+        )
+
+        try:
+            response = await client.fetch(req, raise_error=False)
+        except Exception as e:
+            log.error(f"LLM proxy fetch error for {target_url}: {e}")
+            self.set_status(502)
+            self.write(f"Bad Gateway: {e}")
+            return
+
+        self.set_status(response.code)
+        for header, value in response.headers.get_all():
+            header_lower = header.lower()
+            if header_lower in ('content-length', 'content-encoding', 'transfer-encoding',
+                                'connection', 'keep-alive', 'content-security-policy'):
+                continue
+            if header_lower == 'location':
+                # rescrie redirecturile absolute ale backend-ului catre /llm/
+                loc_parsed = urlparse(value)
+                if loc_parsed.netloc == parsed_target.netloc and loc_parsed.path.startswith('/'):
+                    loc = f"/llm{loc_parsed.path}" + (f"?{loc_parsed.query}" if loc_parsed.query else "")
+                    self.set_header("Location", loc)
+                else:
+                    self.set_header("Location", value)
+                continue
+            self.set_header(header, value)
+
+        if "Access-Control-Allow-Origin" not in self._headers:
+            origin = self.request.headers.get("Origin")
+            if origin:
+                self.set_header("Access-Control-Allow-Origin", origin)
+        if "Access-Control-Allow-Credentials" not in self._headers:
+            self.set_header("Access-Control-Allow-Credentials", "true")
+
+        if state["is_html"]:
+            # fetch() s-a rezolvat = corpul e complet in buffer.
+            # Re-scriem doar pagina de intrare (200); erorile HTML trec nemodificate.
+            try:
+                if state["too_big"]:
+                    log.warning(f"LLM HTML response too large, skipping rewrite for {target_url}")
+                    self.write(state["buf"])
+                else:
+                    encoding = 'utf-8'
+                    content_type = (response.headers.get('Content-Type') or state['content_type']).lower()
+                    if 'charset=' in content_type:
+                        cm = re.search(r'charset=([\w-]+)', content_type, re.IGNORECASE)
+                        if cm:
+                            encoding = cm.group(1)
+                    content = state["buf"].decode(encoding, errors='replace')
+                    if response.code == 200:
+                        content = self._rewrite_llm_html(content)
+                    self.write(content.encode(encoding))
+            except Exception as e:
+                log.error(f"LLM HTML rewrite error for {target_url}: {e}")
+
+class LlmUiWebSocketProxy(WebSocketBaseHandler):
+    """Proxy WebSocket pentru interfata llama.cpp, pe ruta /llm-ws.
+
+    Shim-ul injectat in pagina /llm/ redirectioneaza URL-urile WebSocket
+    same-origin absolute aici; sub-path-ul dupa /llm-ws se paseaza neschimbat
+    catre serverul LLM din LLM_UI[\"url\"]."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.backend_ws = None
+        self._running = True
+        self.username = None
+        self.session_id = None
+
+    def check_origin(self, origin):
+        return True
+
+    def _llm_ws_url(self):
+        url = (LLM_UI.get("url") or "").strip().rstrip('/')
+        if not url:
+            return None
+        if url.startswith("https://"):
+            base = url.replace("https://", "wss://")
+        else:
+            base = url.replace("http://", "ws://")
+
+        raw_path = self.request.uri.split('?')[0]
+        if raw_path.startswith('/llm-ws/'):
+            sub_path = raw_path[len('/llm-ws'):]
+        elif raw_path == '/llm-ws':
+            sub_path = '/'
+        else:
+            sub_path = '/'
+
+        target = f"{base}{sub_path}"
+        if self.request.query:
+            target += "?" + self.request.query
+        return target
+
+    async def open(self, *args):
+        # *args: grupurile regex-ului din ruta (calea e din request.uri)
+        if not is_authenticated(self):
+            self.close(code=4001, reason="Not authenticated")
+            return
+
+        session_id = self.current_user
+        if not session_id:
+            self.close(code=4001, reason="Not authenticated")
+            return
+
+        session_data = get_session(session_id)
+        if not session_data:
+            self.close(code=4002, reason="Session not found")
+            return
+
+        if not bool(LLM_UI.get("enabled", False)):
+            self.close(code=4004, reason="LLM UI disabled")
+            return
+
+        self.username = session_data["user"]
+        self.session_id = session_id
+        PROXY_WEBSOCKETS.setdefault(session_id, set()).add(self)
+
+        backend_url = self._llm_ws_url()
+        if not backend_url:
+            self.close(code=4004, reason="LLM UI not configured")
+            return
+
+        log.info(f"LLM WebSocket connecting for user {self.username} to {backend_url}")
+
+        ws_headers = {}
+        for h in ['User-Agent', 'Accept-Language', 'Cookie']:
+            if h in self.request.headers:
+                ws_headers[h] = self.request.headers[h]
+
+        if 'Cookie' in ws_headers:
+            cookies = ws_headers['Cookie'].split('; ')
+            filtered = [c for c in cookies if not c.startswith(('session_id=', 'admin_session_id='))]
+            if filtered:
+                ws_headers['Cookie'] = '; '.join(filtered)
+            else:
+                del ws_headers['Cookie']
+
+        parsed = urlparse(backend_url)
+        ws_headers['Host'] = parsed.netloc
+        ws_headers['Origin'] = f"{'https' if parsed.scheme == 'wss' else 'http'}://{parsed.netloc}"
+
+        for attempt in range(1, 4):
+            try:
+                request = tornado.httpclient.HTTPRequest(
+                    url=backend_url,
+                    headers=ws_headers,
+                    connect_timeout=10,
+                    request_timeout=600,
+                    validate_cert=False
+                )
+                self.backend_ws = await tornado.websocket.websocket_connect(
+                    request,
+                    ping_interval=60,
+                    ping_timeout=120,
+                    max_message_size=500 * 1024 * 1024
+                )
+                break
+            except Exception as e:
+                log.warning(f"LLM WebSocket backend connect attempt {attempt}/3 failed for {self.username}: {e}")
+                if attempt == 3:
+                    self.close(code=4000, reason="Backend unreachable")
+                    return
+                await asyncio.sleep(1.0 * attempt)
+
+        asyncio.create_task(self._pipe_backend_to_client())
+
+    async def _pipe_backend_to_client(self):
+        try:
+            while self._running and self.backend_ws:
+                msg = await self.backend_ws.read_message()
+                if msg is None:
+                    break
+                if self.ws_connection and not self.ws_connection.is_closing():
+                    await self.write_message(msg, isinstance(msg, bytes))
+        except tornado.websocket.WebSocketClosedError:
+            pass
+        except Exception as e:
+            log.error(f"LLM WebSocket pipe error for {self.username}: {e}")
+        finally:
+            self._running = False
+            if self.backend_ws:
+                try:
+                    self.backend_ws.close()
+                except Exception:
+                    pass
+            if self.ws_connection and not self.ws_connection.is_closing():
+                try:
+                    self.close(code=4000, reason="backend_disconnected")
+                except Exception:
+                    pass
+
+    async def on_message(self, message):
+        if self.backend_ws and self._running:
+            try:
+                await self.backend_ws.write_message(message, isinstance(message, bytes))
+            except Exception as e:
+                log.error(f"LLM WebSocket write error for {self.username}: {e}")
+                self.close()
+
+    def on_close(self):
+        self._running = False
+        if self.session_id and self.session_id in PROXY_WEBSOCKETS:
+            PROXY_WEBSOCKETS[self.session_id].discard(self)
+            if not PROXY_WEBSOCKETS[self.session_id]:
+                del PROXY_WEBSOCKETS[self.session_id]
+        if self.backend_ws:
+            try:
+                self.backend_ws.close()
+            except Exception:
+                pass
+        log.info(f"LLM WebSocket closed for user {self.username}")
+
 class MultiInstanceProxyHandler(BaseHandler):
     def set_default_headers(self):
         origin = self.request.headers.get("Origin")
@@ -2983,9 +4230,16 @@ class MultiInstanceProxyHandler(BaseHandler):
         session_id = self.current_user
         if not session_id:
             return None
-        
+
         session_data = get_session(session_id)
-        return session_data.get("comfy_url") if session_data else None
+        if not session_data:
+            return None
+        user_data = USERS.get(session_data.get("user"))
+        if user_data:
+            resolved = resolve_user_comfy_url(user_data)
+            session_data["comfy_url"] = resolved
+            return resolved
+        return session_data.get("comfy_url")
     
     def _modify_prompt_for_alias(self, body, alias):
         """Modifică prompt-ul pentru a include alias-ul în prefixul fișierelor de ieșire"""
@@ -3130,22 +4384,18 @@ class MultiInstanceProxyHandler(BaseHandler):
         if session_id:
             session_id_val = session_id
             session_data = get_session(session_id_val)
-            if session_data:
-                username = session_data["user"]
-                user_timeout = USERS.get(username, {}).get("session_timeout", 60)
-                
-                if user_timeout > 0:
-                    timeout_seconds = user_timeout * 60
-                    if time.time() - session_data["created"] > timeout_seconds:
-                        if username in USERS:
-                            USERS[username]["instances"] = max(0, USERS[username]["instances"] - 1)
-                        record_session_end(session_id_val)
-                        clear_user_first_session(session_id_val)
-                        del sessions[session_id_val]
-                        renumber_session_indices(username)
-                        self.clear_cookie("session_id", path="/")
-                        self.render("session_expired.html", about_modal=ABOUT_DRAWER_HTML)
-                        return
+            if session_data and session_expired(session_data):
+                # aceeași cale ca reaperul: contor eliberat, client deconectat
+                expire_session(session_id_val, reason="expired")
+                self.clear_cookie("session_id", path="/")
+                self.render("session_expired.html", about_modal=ABOUT_DRAWER_HTML)
+                return
+            if not session_data and session_id_val in EXPIRED_SESSIONS:
+                # deja expirată server-side (reaper) — navigare cu cookie vechi
+                EXPIRED_SESSIONS.pop(session_id_val, None)
+                self.clear_cookie("session_id", path="/")
+                self.render("session_expired.html", about_modal=ABOUT_DRAWER_HTML)
+                return
         
         # Verifică autentificarea
         if not is_authenticated(self):
@@ -3163,8 +4413,13 @@ class MultiInstanceProxyHandler(BaseHandler):
             self.redirect("/login")
             return
             
-        # Verifică dacă instanța e gata
-        if not comfy_instances_ready.get(comfy_url, False) and not (path and path.startswith(('login', 'logout', 'health', 'waiting'))):
+        # Verifică dacă instanța e gata — blocăm DOAR pagina HTML de intrare cu
+        # waiting.html. Toate API/asset/WS calls trec prin proxy indiferent de
+        # starea de ready, altfel după un restart coada restaurată de guardian nu
+        # apărea în UI: frontend-ul face GET /queue prin proxy la reconnect,
+        # primea HTML în loc de JSON și afișa coadă goală (direct pe ComfyUI era OK).
+        is_entry_page = (not path or path == 'index.html')
+        if not comfy_instances_ready.get(comfy_url, False) and is_entry_page:
             self.render("waiting.html", about_modal=ABOUT_DRAWER_HTML)
             return
 
@@ -3380,6 +4635,11 @@ class MultiInstanceProxyHandler(BaseHandler):
                         session_index = session_data.get("session_index", 1) if session_data else 1
                         alias = session_data.get("alias", "") if session_data else ""
                         content = self._inject_ui(content, proxy_username, session_index, alias)
+                        # The injected page contains the alias snapshot, so it must
+                        # never be served from a cache after login/logout.
+                        self.set_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+                        self.set_header("Pragma", "no-cache")
+                        self.set_header("Expires", "0")
                     
                     self.write(content.encode(encoding))
                 except Exception as e:
@@ -3391,6 +4651,10 @@ class MultiInstanceProxyHandler(BaseHandler):
                 
         except tornado.httpclient.HTTPError as e:
             log.error(f"HTTP error for {target_url}: {str(e)}")
+            # Marchează imediat instanța ca ne-ready, fără a aștepta scan-ul periodic
+            if comfy_instances_ready.get(comfy_url, False):
+                log.warning(f"! ComfyUI {comfy_url} marked OFFLINE by proxy error")
+            comfy_instances_ready[comfy_url] = False
             if e.code == 599:  # Timeout
                 self.set_status(504)
                 self.write("Gateway Timeout - The upstream server took too long to respond")
@@ -3399,6 +4663,9 @@ class MultiInstanceProxyHandler(BaseHandler):
                 self.write(f"Bad Gateway: {str(e)}")
         except Exception as e:
             log.error(f"Proxy error for {target_url}: {str(e)}", exc_info=True)
+            if comfy_instances_ready.get(comfy_url, False):
+                log.warning(f"! ComfyUI {comfy_url} marked OFFLINE by proxy error")
+            comfy_instances_ready[comfy_url] = False
             self.set_status(502)
             self.write(f"Bad Gateway: {str(e)}")
     
@@ -3429,9 +4696,32 @@ class MultiInstanceProxyHandler(BaseHandler):
                 escaped_settings = USER_SETTINGS_MODAL_HTML.replace('`', '\\`').replace('\n', ' ')
                 escaped_session = SESSION_MODALS_HTML.replace('`', '\\`').replace('\n', ' ')
                 escaped_workflow = WORKFLOW_BROWSER_HTML.replace('`', '\\`').replace('\n', ' ')
+                escaped_disconnect = DISCONNECT_MODAL_HTML.replace('`', '\\`').replace('\n', ' ')
+                alias_session_config = {
+                    "alias": alias or "",
+                    "saveUrl": "/api/alias-session/save",
+                    "loadUrl": "/api/alias-session/load",
+                    "exactKeys": sorted(ALIAS_SESSION_EXACT_KEYS),
+                    "keyPrefixes": list(ALIAS_SESSION_KEY_PREFIXES),
+                }
+                if alias:
+                    snapshot = load_alias_session(alias)
+                    if snapshot:
+                        alias_session_config["snapshot"] = {
+                            "updated_at": snapshot["updated_at"],
+                            "data": snapshot["data"],
+                            "session_data": snapshot["session_data"],
+                        }
+                alias_session_json = json_for_html_script(alias_session_config)
+                # Butonul LLM apare doar cand ruta /llm/ e activata in config
+                if LLM_UI.get("enabled", False) and LLM_UI.get("url"):
+                    llm_btn = '<a href="/llm/" class="comfy-llm-btn" target="_blank" rel="noopener" title="LLM UI (llama.cpp)">LLM</a>'
+                else:
+                    llm_btn = ''
                 our_injection = f"""
                 <link rel="stylesheet" type="text/css" href="/static/css/styles.css">
-                <script src="/static/js/main.js"></script>
+                <script id="comfy-alias-session-config">window.__COMFY_ALIAS_SESSION = {alias_session_json};</script>
+                <script src="/static/js/main.js?v=20261023"></script>
                 
                 <style id="comfy-auth-styles">
                 .comfy-auth-overlay {{
@@ -3526,6 +4816,21 @@ class MultiInstanceProxyHandler(BaseHandler):
                 .comfy-about-btn:hover {{ background: #0056b3; }}
                 .comfy-settings-btn:hover {{ background: #218838; }}
                 .comfy-logout-btn:hover {{ background: #c82333; }}
+
+                .comfy-llm-btn {{
+                    background: #6f42c1;
+                    color: white;
+                    border: none;
+                    padding: 0 8px;
+                    border-radius: 0 0 0 0;
+                    cursor: pointer;
+                    text-decoration: none;
+                    font-size: 11px;
+                    height: 25px;
+                    display: flex;
+                    align-items: center;
+                }}
+                .comfy-llm-btn:hover {{ background: #59359a; }}
 
                 .comfy-lock-btn {{
                     background: none;
@@ -3663,6 +4968,52 @@ class MultiInstanceProxyHandler(BaseHandler):
 
                 /* Hide native load/save buttons that conflict with our workflow manager */
                 .comfy-workflow-btn, button[onclick*="queuePrompt"] {{ display: none !important; }}
+
+                .comfy-disconnect-modal {{
+                    display: none;
+                    position: fixed;
+                    z-index: 30000;
+                    left: 0;
+                    top: 0;
+                    width: 100%;
+                    height: 100%;
+                    background-color: rgba(0,0,0,0.85);
+                }}
+                .comfy-disconnect-modal-content {{
+                    background-color: #2a2a2a;
+                    margin: 15% auto;
+                    padding: 35px;
+                    border-radius: 10px;
+                    width: 480px;
+                    max-width: 90%;
+                    text-align: center;
+                    box-shadow: 0 0 25px rgba(0,0,0,0.6);
+                    border: 2px solid #dc3545;
+                }}
+                .comfy-disconnect-icon {{ font-size: 48px; margin-bottom: 10px; }}
+                .comfy-disconnect-modal h2 {{ color: #dc3545; margin-bottom: 20px; font-size: 26px; }}
+                .comfy-disconnect-modal p {{ margin-bottom: 20px; line-height: 1.6; color: #fff; font-size: 16px; }}
+                .comfy-disconnect-spinner {{
+                    width: 40px;
+                    height: 40px;
+                    margin: 10px auto 20px auto;
+                    border: 4px solid #444;
+                    border-top: 4px solid #dc3545;
+                    border-radius: 50%;
+                    animation: comfyDisconnectSpin 1s linear infinite;
+                }}
+                @keyframes comfyDisconnectSpin {{
+                    0% {{ transform: rotate(0deg); }}
+                    100% {{ transform: rotate(360deg); }}
+                }}
+                .comfy-disconnect-footer {{
+                    margin-top: 10px;
+                    padding-top: 12px;
+                    border-top: 1px solid #444;
+                    color: #999;
+                    font-size: 13px;
+                    line-height: 1.5;
+                }}
                 </style>
                 
                 <script id="comfy-auth-init">
@@ -3686,6 +5037,7 @@ class MultiInstanceProxyHandler(BaseHandler):
                     const buttonsDiv = document.createElement('div');
                     buttonsDiv.className = 'comfy-auth-buttons';
                     buttonsDiv.innerHTML = `
+                        {llm_btn}
                         <button class="comfy-about-btn" onclick="openAboutModal()">?</button>
                         <button class="comfy-settings-btn" onclick="openUserSettingsModal()" title="Settings">SET</button>
                         <a href="/logout" class="comfy-logout-btn">Logout</a>
@@ -3696,6 +5048,7 @@ class MultiInstanceProxyHandler(BaseHandler):
                     document.body.insertAdjacentHTML('beforeend', `{escaped_settings}`);
                     document.body.insertAdjacentHTML('beforeend', `{escaped_session}`);
                     document.body.insertAdjacentHTML('beforeend', `{escaped_workflow}`);
+                    document.body.insertAdjacentHTML('beforeend', `{escaped_disconnect}`);
 
                     document.body.appendChild(overlay);
                     document.body.appendChild(userInfo);
@@ -3754,6 +5107,364 @@ class MultiInstanceProxyHandler(BaseHandler):
         except Exception as e:
             log.error(f"Error streaming response: {e}")
 
+@tornado.web.stream_request_body
+class WebDAVProxyHandler(BaseHandler):
+    """Reverse proxy to a user's per-instance WebDAV file server (:9080).
+
+    The browser UI authenticates with cookie sessions, but Windows' native
+    WebDAV client only sends HTTP Basic credentials. This route validates Basic
+    auth against the same user store and forwards every WebDAV verb to the
+    WSGIDAV server running in the user's ComfyUI container, rewriting the path
+    prefix and the Destination/Location headers across the hop.
+    """
+
+    WEBDAV_PORT = os.environ.get("COMFY_WEBDAV_PORT", "9080")
+
+    SUPPORTED_METHODS = (
+        "GET", "HEAD", "POST", "DELETE", "PATCH", "PUT", "OPTIONS",
+        "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK",
+    )
+
+    def check_xsrf_cookie(self):
+        # WebDAV clients authenticate with HTTP Basic auth, never cookies, so
+        # the CSRF cookie check has no applicability here.
+        pass
+
+    def set_default_headers(self):
+        origin = self.request.headers.get("Origin")
+        if origin:
+            self.set_header("Access-Control-Allow-Origin", origin)
+        self.set_header("Access-Control-Allow-Methods",
+                        "GET, POST, PUT, DELETE, OPTIONS, HEAD, PATCH, PROPFIND, "
+                        "PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK")
+        self.set_header("Access-Control-Allow-Headers",
+                        "authorization, content-type, depth, destination, "
+                        "overwrite, timeout, lock-token")
+        self.set_header("Access-Control-Allow-Credentials", "true")
+
+    def _public_webdav_host(self):
+        host = self.request.headers.get("X-Forwarded-Host", self.request.host)
+        return host.split(":")[0]
+
+    def _public_webdav_base(self):
+        scheme = self.request.headers.get("X-Forwarded-Proto") or self.request.protocol
+        return f"{scheme}://{self._public_webdav_host()}/webdav"
+
+    def _authenticate_basic(self):
+        auth = self.request.headers.get("Authorization", "")
+        if not auth.lower().startswith("basic "):
+            return None
+        try:
+            decoded = base64.b64decode(auth[6:].strip()).decode("utf-8")
+        except Exception:
+            return None
+        username, _, password = decoded.partition(":")
+        user_data = USERS.get(username)
+        if not user_data or not check_password(user_data.get("password", ""), password):
+            return None
+        return user_data
+
+    def initialize(self):
+        self._webdav_started = False
+        self._webdav_queue = None
+        self._webdav_fetch = None
+        self._webdav_done = False
+        self._webdav_small_body = []
+        self._webdav_state = None
+        self._webdav_headers = {}
+        self._webdav_target = ""
+        self._webdav_public = ""
+
+    async def prepare(self):
+        super().prepare()
+        connection = getattr(self.request, "connection", None)
+        if connection is not None and hasattr(connection, "set_max_body_size"):
+            connection.set_max_body_size(WEBDAV_MAX_TRANSFER)
+
+        method = self.request.method
+        if method == "OPTIONS":
+            self.set_status(200)
+            self.set_header("DAV", "1,2")
+            self.set_header("MS-Author-Via", "DAV")
+            self.set_header("Allow", ", ".join(self.SUPPORTED_METHODS))
+            self.set_header("Content-Length", "0")
+            self.finish()
+            return
+
+        user_data = self._authenticate_basic()
+        if not user_data:
+            self.set_status(401)
+            self.set_header("WWW-Authenticate", 'Basic realm="comfyui-webdav"')
+            self.finish()
+            return
+
+        parsed = urlparse(resolve_user_comfy_url(user_data))
+        webdav_target = urlunparse((
+            parsed.scheme, f"{parsed.hostname}:{self.WEBDAV_PORT}", "", "", "", ""))
+        self._webdav_target = webdav_target
+        self._webdav_public = self._public_webdav_base()
+        self._webdav_headers = self._build_request_headers(webdav_target)
+        self._webdav_state = {
+            "status": 200, "headers": [],
+            "headers_applied": False, "body_written": False,
+        }
+        self._webdav_started = True
+
+        if method not in WEBDAV_UPLOAD_METHODS:
+            return
+
+        self._webdav_queue = asyncio.Queue(maxsize=WEBDAV_UPLOAD_QUEUE_SIZE)
+        path = self.request.path[len("/webdav"):].lstrip("/")
+        state = self._webdav_state
+
+        async def body_producer(write):
+            queue = self._webdav_queue
+            while True:
+                chunk = await queue.get()
+                if chunk is None:
+                    break
+                if not chunk:
+                    continue
+                await write(chunk)
+
+        req = self._make_webdav_request(
+            method, webdav_target + "/" + path, self._webdav_headers, state,
+            body_producer=body_producer)
+        self._webdav_fetch = get_webdav_http_client().fetch(req, raise_error=False)
+
+        def _fetch_done(_future):
+            self._webdav_done = True
+            queue = self._webdav_queue
+            if queue is not None:
+                try:
+                    queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+
+        self._webdav_fetch.add_done_callback(_fetch_done)
+
+    async def data_received(self, chunk):
+        if not chunk or self._webdav_done or not self._webdav_started:
+            return
+        if self.request.method in WEBDAV_UPLOAD_METHODS:
+            try:
+                await self._webdav_queue.put(chunk)
+            except Exception:
+                pass
+        else:
+            self._webdav_small_body.append(chunk)
+
+    def _build_request_headers(self, webdav_target):
+        headers = {}
+        for key, value in self.request.headers.items():
+            lower = key.lower()
+            if lower in ("host", "content-length", "transfer-encoding",
+                         "connection", "keep-alive", "destination",
+                         "authorization", "cookie", "accept-encoding",
+                         "expect"):
+                continue
+            headers[key] = value
+        headers["Host"] = urlparse(webdav_target).netloc
+        client_ip = self.get_client_ip()
+        headers["X-Forwarded-For"] = client_ip
+        headers["X-Forwarded-Proto"] = self.request.protocol
+        headers["X-Real-IP"] = client_ip
+        if self.request.method in WEBDAV_UPLOAD_METHODS:
+            content_length = self.request.headers.get("Content-Length")
+            if content_length is not None:
+                headers["Content-Length"] = content_length
+
+        dest = self.request.headers.get("Destination")
+        if dest:
+            parsed_dest = urlparse(dest)
+            dest_path = parsed_dest.path or ""
+            if parsed_dest.hostname:
+                if parsed_dest.hostname.lower() == self._public_webdav_host().lower() \
+                        and dest_path.startswith("/webdav"):
+                    headers["Destination"] = webdav_target + dest_path[len("/webdav"):]
+                else:
+                    headers["Destination"] = dest
+            elif dest_path.startswith("/webdav"):
+                headers["Destination"] = webdav_target + dest_path[len("/webdav"):]
+            else:
+                headers["Destination"] = dest
+        return headers
+
+    def _apply_webdav_headers(self, state):
+        if state["headers_applied"]:
+            return
+        state["headers_applied"] = True
+        code = state["status"]
+        if code < 200 or code > 599:
+            code = 200
+        self.set_status(code)
+        counts = {}
+        for header, value in state["headers"]:
+            lower = header.lower()
+            if lower in ("transfer-encoding", "connection", "keep-alive",
+                         "proxy-connection", "server"):
+                continue
+            if lower == "content-length" and (self.request.method == "HEAD" or code in (204, 304)):
+                continue
+            if lower == "location" and value.startswith(self._webdav_target):
+                value = self._webdav_public + value[len(self._webdav_target):]
+            if counts.get(lower):
+                self.add_header(header, value)
+            else:
+                self.set_header(header, value)
+            counts[lower] = counts.get(lower, 0) + 1
+
+    def _webdav_callbacks(self, state):
+        def on_header(line):
+            if state["headers_applied"]:
+                return
+            line = line.rstrip("\r\n")
+            if not line:
+                self._apply_webdav_headers(state)
+                return
+            if line.lower().startswith("http/"):
+                parts = line.split(" ", 2)
+                if len(parts) >= 2:
+                    try:
+                        code = int(parts[1])
+                        if code >= 200:
+                            state["status"] = code
+                    except ValueError:
+                        pass
+                return
+            if ":" in line:
+                key, value = line.split(":", 1)
+                state["headers"].append((key, value.strip()))
+
+        def on_chunk(chunk):
+            if not chunk:
+                return
+            if not state["headers_applied"]:
+                self._apply_webdav_headers(state)
+            state["body_written"] = True
+            try:
+                self.write(chunk)
+                self.flush()
+            except Exception as e:
+                log.warning(f"WebDAV: cannot stream response to client: {e}")
+                self._webdav_done = True
+                queue = self._webdav_queue
+                if queue is not None:
+                    try:
+                        queue.put_nowait(None)
+                    except asyncio.QueueFull:
+                        pass
+
+        return on_header, on_chunk
+
+    def _make_webdav_request(self, method, url, headers, state,
+                             body=None, body_producer=None):
+        on_header, on_chunk = self._webdav_callbacks(state)
+        return tornado.httpclient.HTTPRequest(
+            url=url,
+            method=method,
+            headers=headers,
+            body=body,
+            body_producer=body_producer,
+            header_callback=on_header,
+            streaming_callback=on_chunk,
+            follow_redirects=False,
+            connect_timeout=30,
+            request_timeout=0,
+            validate_cert=False,
+            decompress_response=False,
+            allow_nonstandard_methods=True,
+        )
+
+    def _finish_webdav_response(self, response, state):
+        if self._finished:
+            return
+        if not state["headers_applied"]:
+            code = response.code
+            if code < 200 or code > 599 or code == 599:
+                code = 502
+            self.set_status(code)
+            self.set_header("Content-Type", "text/plain; charset=utf-8")
+            if not state["body_written"]:
+                if response.body:
+                    self.write(response.body)
+                elif code >= 400:
+                    self.write(f"WebDAV backend returned {code}")
+        self.finish()
+
+    async def _proxy_request(self, method, path):
+        if not self._webdav_started:
+            return
+        state = self._webdav_state
+        if method in WEBDAV_UPLOAD_METHODS:
+            try:
+                await self._webdav_queue.put(None)
+            except Exception:
+                pass
+            fetch = self._webdav_fetch
+        else:
+            body = b"".join(self._webdav_small_body) if self._webdav_small_body else None
+            target_url = self._webdav_target + "/" + (path or "").lstrip("/")
+            req = self._make_webdav_request(
+                method, target_url, self._webdav_headers, state, body=body)
+            fetch = get_webdav_http_client().fetch(req, raise_error=False)
+        try:
+            response = await fetch
+        except Exception as e:
+            log.error(f"WebDAV proxy fetch failed ({method} {path}): {e}")
+            if not self._finished:
+                if not state["headers_applied"]:
+                    self.set_status(502)
+                    self.set_header("Content-Type", "text/plain; charset=utf-8")
+                    if not state["body_written"]:
+                        self.write("WebDAV backend unavailable")
+                self.finish()
+            return
+        self._finish_webdav_response(response, state)
+
+    async def get(self, path=""):
+        await self._proxy_request("GET", path or "")
+
+    async def put(self, path=""):
+        await self._proxy_request("PUT", path or "")
+
+    async def delete(self, path=""):
+        await self._proxy_request("DELETE", path or "")
+
+    async def head(self, path=""):
+        await self._proxy_request("HEAD", path or "")
+
+    async def options(self, path=""):
+        await self._proxy_request("OPTIONS", path or "")
+
+    async def post(self, path=""):
+        await self._proxy_request("POST", path or "")
+
+    async def patch(self, path=""):
+        await self._proxy_request("PATCH", path or "")
+
+    async def propfind(self, path=""):
+        await self._proxy_request("PROPFIND", path or "")
+
+    async def proppatch(self, path=""):
+        await self._proxy_request("PROPPATCH", path or "")
+
+    async def mkcol(self, path=""):
+        await self._proxy_request("MKCOL", path or "")
+
+    async def copy(self, path=""):
+        await self._proxy_request("COPY", path or "")
+
+    async def move(self, path=""):
+        await self._proxy_request("MOVE", path or "")
+
+    async def lock(self, path=""):
+        await self._proxy_request("LOCK", path or "")
+
+    async def unlock(self, path=""):
+        await self._proxy_request("UNLOCK", path or "")
+
+
 # === WEBSOCKET PROXY COMPLET - VERSIUNE CORECTATĂ ===
 class MultiInstanceWebSocketProxy(WebSocketBaseHandler):
     def __init__(self, *args, **kwargs):
@@ -3761,7 +5472,9 @@ class MultiInstanceWebSocketProxy(WebSocketBaseHandler):
         self.comfy_ws = None
         self._running = True
         self.username = None
+        self.session_id = None
         self._ping_interval = None
+        self._last_backend_msg = time.time()
     
     def check_origin(self, origin):
         return True
@@ -3775,7 +5488,11 @@ class MultiInstanceWebSocketProxy(WebSocketBaseHandler):
         if not session_data:
             return None
         
-        comfy_url = session_data.get("comfy_url", "http://127.0.0.1:8188")
+        user_data = USERS.get(session_data.get("user"))
+        if user_data:
+            comfy_url = resolve_user_comfy_url(user_data)
+        else:
+            comfy_url = session_data.get("comfy_url", "http://127.0.0.1:8188")
         # Construiește URL-ul WebSocket corect
         if comfy_url.startswith("https://"):
             base = comfy_url.replace("https://", "wss://")
@@ -3791,136 +5508,128 @@ class MultiInstanceWebSocketProxy(WebSocketBaseHandler):
         return base
     
     async def open(self):
-        # Force populate current_user
         _ = self.current_user
 
         if not is_authenticated(self):
             self.close(code=4001, reason="Not authenticated")
             return
-        
+
         session_id = self.current_user
         if not session_id:
             self.close(code=4001, reason="Not authenticated")
             return
-        
+
         session_data = get_session(session_id)
         if not session_data:
             self.close(code=4002, reason="Session not found")
             return
 
         self.username = session_data["user"]
-        
+        # registry: reaperul de sesiuni trebuie să poată închide proxy-urile
+        # unui utilizator când sesiunea lui expiră
+        self.session_id = session_id
+        PROXY_WEBSOCKETS.setdefault(session_id, set()).add(self)
+        user_data = USERS.get(self.username)
+        self.comfy_url = resolve_user_comfy_url(user_data) if user_data else session_data.get("comfy_url", "http://127.0.0.1:8188")
+
         comfy_ws_url = self.get_user_comfy_ws_url()
         if not comfy_ws_url:
             self.close(code=4002, reason="No ComfyUI instance")
             return
-        
+
         log.info(f"WebSocket connecting for user {self.username} to {comfy_ws_url}")
-        
-        try:
-            # Build URL with parameters in query string to transmit session
-            parsed_url = urlparse(comfy_ws_url)
-            query_params = []
-            if parsed_url.query:
-                query_params.append(parsed_url.query)
-            
-            # Includem parametrii originali de la client (ex: clientId)
-            if self.request.query:
-                query_params.append(self.request.query)
 
-            # Adăugăm session_id în query string
-            if session_id:
-                query_params.append(f"session_id={session_id}")
-            
-            # Reconstruim URL-ul cu parametrii
-            new_query = "&".join(query_params) if query_params else ""
-            comfy_ws_url_with_params = urlunparse((
-                parsed_url.scheme,
+        # Build the backend WS URL with all query params
+        parsed_url = urlparse(comfy_ws_url)
+        query_params = []
+        if parsed_url.query:
+            query_params.append(parsed_url.query)
+        if self.request.query:
+            query_params.append(self.request.query)
+        if session_id:
+            query_params.append(f"session_id={session_id}")
+
+        new_query = "&".join(query_params) if query_params else ""
+        comfy_ws_url_with_params = urlunparse((
+            parsed_url.scheme,
+            parsed_url.netloc,
+            parsed_url.path,
+            parsed_url.params,
+            new_query,
+            parsed_url.fragment
+        ))
+
+        log.info(f"WebSocket connecting with session in URL: {comfy_ws_url_with_params}")
+
+        # Build headers
+        ws_headers = {}
+        for h in ['User-Agent', 'Accept-Language', 'Cookie']:
+            if h in self.request.headers:
+                ws_headers[h] = self.request.headers[h]
+
+        if 'Referer' in self.request.headers:
+            ref_parsed = urlparse(self.request.headers['Referer'])
+            ref_path = ref_parsed.path
+            if ref_path.startswith('/comfy/'):
+                ref_path = ref_path[6:]
+            elif ref_path == '/comfy':
+                ref_path = '/'
+
+            ws_headers['Referer'] = urlunparse((
+                'http' if parsed_url.scheme == 'ws' else 'https',
                 parsed_url.netloc,
-                parsed_url.path,
-                parsed_url.params,
-                new_query,
-                parsed_url.fragment
+                ref_path,
+                ref_parsed.params,
+                ref_parsed.query,
+                ref_parsed.fragment
             ))
-            
-            log.info(f"WebSocket connecting with session in URL: {comfy_ws_url_with_params}")
-            
-            # Pregătește headerele pentru WebSocket
-            ws_headers = {}
-            for h in ['User-Agent', 'Accept-Language', 'Cookie']:
-                if h in self.request.headers:
-                    ws_headers[h] = self.request.headers[h]
 
-            # Adaugă Referer rewriten pentru WebSocket
-            if 'Referer' in self.request.headers:
-                ref_parsed = urlparse(self.request.headers['Referer'])
-                ref_path = ref_parsed.path
-                if ref_path.startswith('/comfy/'):
-                    ref_path = ref_path[6:]
-                elif ref_path == '/comfy':
-                    ref_path = '/'
+        ws_headers['Host'] = parsed_url.netloc
+        ws_headers['Origin'] = f"{'https' if parsed_url.scheme == 'wss' else 'http'}://{parsed_url.netloc}"
+        ws_headers['Sec-Fetch-Site'] = 'same-origin'
+        ws_headers['X-Forwarded-For'] = self.request.headers.get("X-Forwarded-For", self.request.remote_ip)
+        ws_headers['X-Real-IP'] = self.request.headers.get("X-Real-IP", self.request.remote_ip)
 
-                ws_headers['Referer'] = urlunparse((
-                    'http' if parsed_url.scheme == 'ws' else 'https',
-                    parsed_url.netloc,
-                    ref_path,
-                    ref_parsed.params,
-                    ref_parsed.query,
-                    ref_parsed.fragment
-                ))
+        # Connect to backend WITH retries + backoff BEFORE accepting the browser WS.
+        # This prevents the rapid open/close ping-pong that cancels the frontend's
+        # 1.5s toast debounce during a ComfyUI restart.
+        max_retries = 10
+        backoff = 0.5
+        for attempt in range(1, max_retries + 1):
+            try:
+                request = tornado.httpclient.HTTPRequest(
+                    url=comfy_ws_url_with_params,
+                    headers=ws_headers,
+                    connect_timeout=5,
+                    request_timeout=600,
+                    validate_cert=False
+                )
+                self.comfy_ws = await tornado.websocket.websocket_connect(
+                    request,
+                    # IMPORTANT: ping_interval=5 + ping_timeout=8 omorau conexiunea în
+                    # timpul unui job greu. Event-loop-ul ComfyUI întârzie pong-urile
+                    # >8s când rulează un job mare (ex. panorama 8192x4096), iar
+                    # tornado închidea WS-ul → ComfyUI scria pong pe transport închis
+                    # ('Cannot write to closing transport') și frontend-ul intra în
+                    # buclă de Reconnecting. Direct nu avea acest watchdog.
+                    ping_interval=60,
+                    ping_timeout=120,
+                    max_message_size=500 * 1024 * 1024
+                )
+                log.info(f"WebSocket connected to backend for user {self.username} (attempt {attempt})")
+                break
+            except Exception as e:
+                log.warning(f"WebSocket backend connect attempt {attempt}/{max_retries} failed for {self.username}: {e}")
+                if attempt == max_retries:
+                    log.error(f"WebSocket backend unreachable after {max_retries} attempts for {self.username}")
+                    self.close(code=4000, reason="Backend unreachable")
+                    return
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 4.0)
 
-            ws_headers['Host'] = parsed_url.netloc
-            ws_headers['Origin'] = f"{'https' if parsed_url.scheme == 'wss' else 'http'}://{parsed_url.netloc}"
-            ws_headers['Sec-Fetch-Site'] = 'same-origin'
-
-            # Forward client IP
-            ws_headers['X-Forwarded-For'] = self.request.headers.get("X-Forwarded-For", self.request.remote_ip)
-            ws_headers['X-Real-IP'] = self.request.headers.get("X-Real-IP", self.request.remote_ip)
-
-            # Conectează-te la WebSocket-ul destinație folosind HTTPRequest pentru a include headerele
-            request = tornado.httpclient.HTTPRequest(
-                url=comfy_ws_url_with_params,
-                headers=ws_headers,
-                connect_timeout=60,
-                request_timeout=600,
-                validate_cert=False
-            )
-
-            self.comfy_ws = await tornado.websocket.websocket_connect(
-                request,
-                ping_interval=5,
-                ping_timeout=8,
-                max_message_size=500 * 1024 * 1024  # 500MB pentru fișiere mari
-            )
-            
-            log.info(f"WebSocket connected successfully for user {self.username}")
-            
-            # Pornește task-urile pentru pipe
-            asyncio.create_task(self._pipe_comfy_to_client())
-            asyncio.create_task(self._keep_alive())
-            
-        except Exception as e:
-            log.error(f"WebSocket connection error for user {self.username}: {e}")
-            await self.send_status("disconnected", f"Connection failed: {str(e)}")
-            await asyncio.sleep(0.1)
-            self.close(code=4000, reason=f"Connection failed: {str(e)}")
+        asyncio.create_task(self._pipe_comfy_to_client())
+        asyncio.create_task(self._keep_alive())
     
-    async def send_status(self, status, message=""):
-        """Trimite un mesaj de status explicit către client"""
-        try:
-            if self.ws_connection and not self.ws_connection.is_closing():
-                status_msg = json.dumps({
-                    "type": "status",
-                    "data": {
-                        "status": status,
-                        "message": message,
-                        "sid": -1 if status == "disconnected" else None
-                    }
-                })
-                await self.write_message(status_msg)
-        except:
-            pass
-
     async def _pipe_comfy_to_client(self):
         """Trimite mesajele de la ComfyUI către client"""
         disconnect_reason = None
@@ -3932,7 +5641,9 @@ class MultiInstanceWebSocketProxy(WebSocketBaseHandler):
                         log.info(f"WebSocket closed by server for user {self.username}")
                         disconnect_reason = "backend_disconnected"
                         break
-                    
+
+                    self._last_backend_msg = time.time()
+
                     if self.ws_connection and not self.ws_connection.is_closing():
                         # Monitorizare terminare job via WebSocket
                         if not isinstance(msg, bytes):
@@ -3963,9 +5674,6 @@ class MultiInstanceWebSocketProxy(WebSocketBaseHandler):
             disconnect_reason = "pipe_error"
         finally:
             self._running = False
-            if disconnect_reason:
-                await self.send_status("disconnected", f"Backend connection lost: {disconnect_reason}")
-                await asyncio.sleep(0.1)
             if self.comfy_ws:
                 try: self.comfy_ws.close()
                 except: pass
@@ -3988,6 +5696,10 @@ class MultiInstanceWebSocketProxy(WebSocketBaseHandler):
     def on_close(self):
         """Când conexiunea se închide"""
         self._running = False
+        if self.session_id and self.session_id in PROXY_WEBSOCKETS:
+            PROXY_WEBSOCKETS[self.session_id].discard(self)
+            if not PROXY_WEBSOCKETS[self.session_id]:
+                del PROXY_WEBSOCKETS[self.session_id]
         if self.comfy_ws:
             try:
                 self.comfy_ws.close()
@@ -3996,18 +5708,50 @@ class MultiInstanceWebSocketProxy(WebSocketBaseHandler):
         log.info(f"WebSocket closed for user {self.username}")
     
     async def _keep_alive(self):
-        """Trimite ping-uri pentru a menține conexiunea vie (beat la 20s pentru a preveni timeout Nginx)"""
+        """Trimite ping-uri pentru a menține conexiunea vie (beat la 20s pentru a preveni timeout Nginx).
+        Dacă backend-ul ComfyUI chiar a murit (fără mesaje pe WS AND fără răspuns la probe,
+        repetat), închide conexiunea browser-ului ca frontend-ul să intra în Reconnecting.
+
+        IMPORTANT: nu mai închidem browser-ul doar pentru că o probă HTTP întârzie. În timpul
+        unui job greu (ex. panorama 8192x4096) event-loop-ul ComfyUI poate întârzia GET /system_stats
+        >secunde, deși WS-ul e viu și livrează progres. Asta cauza buclele de conectare/deconectare
+        văzute prin proxy (și flood-ul 'Cannot write to closing transport' în log-ul ComfyUI)."""
+        missed = 0
         while self._running:
             await asyncio.sleep(20)
             if not self._running:
                 break
 
-            # Ping backend (ComfyUI)
-            if self.comfy_ws:
-                try:
-                    self.comfy_ws.ping(b'ping')
-                except:
-                    pass
+            # Ping backend (ComfyUI) — face parte din mecanismul de ping al
+            # websocket_connect (ping_interval=60), deci NU mai trimitem manual:
+            # ping-urile manuale + ping_timeout agresiv omorau conexiunea când
+            # ComfyUI întârzia pong-ul în timpul unui job greu.
+
+            # Verifică dacă backend-ul e mort CU ADEVĂRAT: doar dacă nu a mai trimis
+            # niciun mesaj pe WS de 45s+ ȘI probele HTTP eșuează repetat.
+            now = time.time()
+            silent_long = (now - self._last_backend_msg) > 45
+            if silent_long and self.comfy_ws:
+                if not await self._backend_alive():
+                    missed += 1
+                    if missed >= 2:
+                        log.info(f"ComfyUI backend truly down for user {self.username}, disconnecting browser to show reconnect state")
+                        self._running = False
+                        try:
+                            self.comfy_ws.close()
+                        except:
+                            pass
+                        try:
+                            if self.ws_connection and not self.ws_connection.is_closing():
+                                self.close(code=4000, reason="backend_disconnected")
+                        except:
+                            try: self.close()
+                            except: pass
+                        break
+                else:
+                    missed = 0
+            else:
+                missed = 0
 
             # Ping client (browser via Nginx)
             try:
@@ -4015,6 +5759,21 @@ class MultiInstanceWebSocketProxy(WebSocketBaseHandler):
                     self.ping(b'ping')
             except:
                 pass
+
+    async def _backend_alive(self):
+        """Probe scurt direct către backend-ul ComfyUI (trece pe lângă nginx), ca să
+        detecteze un restart chiar și când conexiunea WS e păstrată artificial vie.
+        Folosim /system_stats (endpoint oficial de health, ușor) nu / care poate
+        întârzia în timpul unui job greu."""
+        url = self.comfy_url
+        if not url:
+            return True
+        try:
+            http = tornado.httpclient.AsyncHTTPClient()
+            response = await http.fetch(url.rstrip('/') + '/system_stats', request_timeout=3, connect_timeout=3, raise_error=False)
+            return response.code in (200, 401)
+        except Exception:
+            return False
 
 # === SIMPLE PROXY FOR STATIC FILES ===
 class StaticFileProxyHandler(BaseHandler):
@@ -4086,7 +5845,7 @@ class HealthHandler(BaseHandler):
                 "max_instances": data["max_instances"],
                 "session_timeout": data.get("session_timeout", 60),
                 "comfy_url": data["comfy_url"],
-                "ready": comfy_instances_ready.get(data["comfy_url"], False),
+                "ready": comfy_instances_ready.get(resolve_user_comfy_url(data), False),
                 "enabled": data.get("enabled", True)
             }
         
@@ -4135,6 +5894,10 @@ def make_auth_app():
         (r"/single-user-lock", SingleUserLockHandler),
         (r"/aliases", AliasListHandler),
         
+        # Alias ComfyUI session persistence
+        (r"/api/alias-session/save", AliasSessionSaveHandler),
+        (r"/api/alias-session/load", AliasSessionLoadHandler),
+        
         # Workflow routes
         (r"/api/workflows/list", WorkflowListHandler),
         (r"/api/workflows/load/(.*)", WorkflowLoadHandler),
@@ -4147,6 +5910,12 @@ def make_auth_app():
         (r"/comfy/ws", MultiInstanceWebSocketProxy),
         (r"/ws", MultiInstanceWebSocketProxy),
         
+        # LLM UI (llama.cpp) - ruta separata, independenta de proxy-ul ComfyUI
+        (r"/llm", LlmUiProxyHandler),
+        (r"/llm/(.*)", LlmUiProxyHandler),
+        (r"/llm-ws", LlmUiWebSocketProxy),
+        (r"/llm-ws/(.*)", LlmUiWebSocketProxy),
+        
         # Root handler
         (r"/", RootHandler),
         
@@ -4158,6 +5927,10 @@ def make_auth_app():
         
         # Main ComfyUI Proxy
         (r"/comfy/(.*)", MultiInstanceProxyHandler),
+        
+        # WebDAV file server (Basic auth, per-user instance)
+        (r"/webdav", WebDAVProxyHandler),
+        (r"/webdav/(.*)", WebDAVProxyHandler),
         
         # Catch-all for other ComfyUI resources
         (r"/(.*)", MultiInstanceProxyHandler),
@@ -4184,6 +5957,8 @@ def make_admin_app():
         (r"/admin/api/sessions/(.*)", AdminSessionsHandler),
         (r"/admin/api/users", AdminUsersHandler),
         (r"/admin/api/users/(.*)", AdminUsersHandler),
+        (r"/admin/api/instances", AdminInstancesHandler),
+        (r"/admin/api/auto-enroll", AdminAutoEnrollHandler),
         (r"/admin/api/blocked-users", AdminBlockedUsersHandler),
         (r"/admin/api/blocked-users/(.*)", AdminBlockedUsersHandler),
         (r"/admin/api/security", AdminSecurityHandler),
@@ -4192,6 +5967,7 @@ def make_admin_app():
         (r"/admin/api/nginx-auth/global", AdminNginxAuthGlobalHandler),
         (r"/admin/api/nginx-auth/user/(.*)", AdminNginxAuthUserHandler),
         (r"/admin/api/server-settings", AdminServerSettingsHandler),
+        (r"/admin/api/llm-ui", AdminLlmUiHandler),
         (r"/admin/api/restart", AdminRestartHandler),
         (r"/admin/api/terminate-session", AdminTerminateSessionHandler),
         (r"/admin/api/workflow-settings", AdminWorkflowSettingsHandler),
@@ -4262,6 +6038,12 @@ if __name__ == "__main__":
         print(f"Workflow directories will be created in: {WORKFLOW_ROOT_DIR}")
         
         loop = tornado.ioloop.IOLoop.current()
+        # reaperul de sesiuni rulează într-un thread și trebuie să poată
+        # închide WebSocket-urile (care trăiesc pe IOLoop) prin add_callback.
+        # Pornește aici, nu la import: are nevoie de IOLoop, și nu trebuie să
+        # curete sesiuni într-un proces care doar importă modulul.
+        MAIN_IOLOOP = loop
+        start_session_reaper()
         loop.start()
         
     except Exception as e:

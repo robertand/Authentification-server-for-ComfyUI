@@ -21,14 +21,65 @@
     .about-btn-login:hover {
         background: #0056b3;
     }
+    .comfy-disconnect-modal {
+        display: none;
+        position: fixed;
+        z-index: 30000;
+        left: 0;
+        top: 0;
+        width: 100%;
+        height: 100%;
+        background-color: rgba(0,0,0,0.85);
+    }
+    .comfy-disconnect-modal-content {
+        background-color: #2a2a2a;
+        margin: 15% auto;
+        padding: 35px;
+        border-radius: 10px;
+        width: 480px;
+        max-width: 90%;
+        text-align: center;
+        box-shadow: 0 0 25px rgba(0,0,0,0.6);
+        border: 2px solid #dc3545;
+    }
+    .comfy-disconnect-icon { font-size: 48px; margin-bottom: 10px; }
+    .comfy-disconnect-modal h2 { color: #dc3545; margin-bottom: 20px; font-size: 26px; }
+    .comfy-disconnect-modal p { margin-bottom: 20px; line-height: 1.6; color: #fff; font-size: 16px; }
+    .comfy-disconnect-spinner {
+        width: 40px;
+        height: 40px;
+        margin: 10px auto 20px auto;
+        border: 4px solid #444;
+        border-top: 4px solid #dc3545;
+        border-radius: 50%;
+        animation: comfy-disconnect-spin 1s linear infinite;
+    }
+    @keyframes comfy-disconnect-spin {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+    }
+    .comfy-disconnect-footer { margin-top: 10px; padding-top: 12px; border-top: 1px solid #444; color: #999; font-size: 13px; }
 </style>
 </head><body>
     <button class="about-btn-login" onclick="openAboutModal()">?</button>
     <h2>ComfyUI is loading...</h2>
     <p>Please wait 1-2 minutes. The page will refresh automatically.</p>
     <div style="margin-top: 30px;">
-        <a href="/logout" style="background: #dc3545; color: white; border: none; padding: 10px 20px; border-radius: 5px; cursor: pointer; text-decoration: none; display: inline-block; font-size: 14px;">Logout</a>
+        <a href="/logout" style="background: #dc3545; color: white; border: none; padding: 12px 30px; border-radius: 5px; cursor: pointer; text-decoration: none; display: inline-block; font-size: 16px; font-weight: bold;">Logout</a>
+        <div style="margin-top: 15px; color: #888; font-size: 12px;">Taking too long? Click Logout and try again.</div>
     </div>
     {% raw about_modal %}
-    <script src="/static/js/main.js"></script>
+    <div id="comfyDisconnectModal" class="comfy-disconnect-modal">
+        <div class="comfy-disconnect-modal-content">
+            <div class="comfy-disconnect-icon">&#9888;&#65039;</div>
+            <h2>Disconnected!</h2>
+            <p>Please wait a moment for the connection to return (or to reestablish).</p>
+            <div class="comfy-disconnect-spinner"></div>
+            <div style="margin-top: 15px;">
+                <a href="/logout" style="background: #dc3545; color: white; border: none; padding: 10px 24px; border-radius: 5px; cursor: pointer; text-decoration: none; display: inline-block; font-size: 14px; font-weight: bold;">Logout</a>
+            </div>
+            <div class="comfy-disconnect-footer">If you restarted ComfyUI, we recommend you refresh the page in the browser.</div>
+        </div>
+    </div>
+    <script src="/static/js/main.js?v=20261023"></script>
 </body></html>

@@ -10,6 +10,194 @@ let typingTimer = null;
 let isTyping = false;
 let attachedFiles = [];
 
+// === ALIAS COMFYUI SESSION PERSISTENCE ===
+// ComfyUI keeps open tabs/drafts in browser storage only. These helpers
+// snapshot the workflow-related keys to the auth server and restore them
+// before the ComfyUI modules boot (this script is injected early in <head>).
+let aliasSessionAutosaveStarted = false;
+let aliasSessionLogoutNavigation = false;
+
+function getAliasSessionConfig() {
+    const cfg = window.__COMFY_ALIAS_SESSION;
+    if (!cfg || !cfg.alias) return null;
+    return cfg;
+}
+
+function aliasSessionKeyMatches(key, cfg) {
+    if (!key) return false;
+    if (Array.isArray(cfg.exactKeys) && cfg.exactKeys.indexOf(key) !== -1) return true;
+    const prefixes = Array.isArray(cfg.keyPrefixes) ? cfg.keyPrefixes : [];
+    for (let i = 0; i < prefixes.length; i++) {
+        if (key.indexOf(prefixes[i]) === 0) return true;
+    }
+    return false;
+}
+
+function collectAliasSessionStorage(storage, cfg) {
+    const out = {};
+    if (!storage) return out;
+    try {
+        for (let i = 0; i < storage.length; i++) {
+            const key = storage.key(i);
+            if (aliasSessionKeyMatches(key, cfg)) {
+                const value = storage.getItem(key);
+                if (typeof value === 'string') out[key] = value;
+            }
+        }
+    } catch (e) {
+        console.log('Alias session: could not read storage', e);
+    }
+    return out;
+}
+
+function clearAliasSessionStorage(storage, cfg) {
+    if (!storage) return;
+    try {
+        const keys = [];
+        for (let i = 0; i < storage.length; i++) {
+            const key = storage.key(i);
+            if (aliasSessionKeyMatches(key, cfg)) keys.push(key);
+        }
+        keys.forEach(function(k) { storage.removeItem(k); });
+    } catch (e) {
+        console.log('Alias session: could not clear storage', e);
+    }
+}
+
+function restoreAliasSession() {
+    const cfg = getAliasSessionConfig();
+    if (!cfg) return;
+    try {
+        clearAliasSessionStorage(localStorage, cfg);
+        clearAliasSessionStorage(sessionStorage, cfg);
+        const snapshot = cfg.snapshot || {};
+        const localData = snapshot.data || {};
+        const sessionData = snapshot.session_data || {};
+        Object.keys(localData).forEach(function(k) {
+            if (aliasSessionKeyMatches(k, cfg)) localStorage.setItem(k, localData[k]);
+        });
+        Object.keys(sessionData).forEach(function(k) {
+            if (aliasSessionKeyMatches(k, cfg)) sessionStorage.setItem(k, sessionData[k]);
+        });
+        cfg.restoredAt = Date.now();
+        cfg.lastSaved = JSON.stringify({
+            data: collectAliasSessionStorage(localStorage, cfg),
+            session_data: collectAliasSessionStorage(sessionStorage, cfg)
+        });
+        console.log('Alias session restored for', cfg.alias, Object.keys(localData).length, 'keys');
+    } catch (e) {
+        console.error('Alias session: restore failed', e);
+    }
+}
+
+function buildAliasSessionPayload(cfg) {
+    return {
+        data: collectAliasSessionStorage(localStorage, cfg),
+        session_data: collectAliasSessionStorage(sessionStorage, cfg)
+    };
+}
+
+function flushAliasSession(useBeacon, force) {
+    const cfg = getAliasSessionConfig();
+    if (!cfg) return Promise.resolve(false);
+    let body;
+    try {
+        body = JSON.stringify(buildAliasSessionPayload(cfg));
+    } catch (e) {
+        return Promise.resolve(false);
+    }
+    if (!force && body === cfg.lastSaved) return Promise.resolve(false);
+    const previous = cfg.lastSaved;
+    cfg.lastSaved = body;
+    let bodyBytes = body.length;
+    try {
+        bodyBytes = new Blob([body]).size;
+    } catch (e) {
+        // Older browsers: fall back to the character count.
+    }
+    if (useBeacon && navigator.sendBeacon) {
+        try {
+            const blob = new Blob([body], {type: 'application/json'});
+            if (navigator.sendBeacon(cfg.saveUrl, blob)) {
+                return Promise.resolve(true);
+            }
+            // Beacon refused (usually >64 KB): fall through to fetch.
+        } catch (e) {
+            // Fall through to fetch.
+        }
+    }
+    return fetch(cfg.saveUrl, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        body: body,
+        // Chromium caps keepalive bodies at 64 KB; larger bodies must use a
+        // normal fetch while the logout navigation is still waiting.
+        keepalive: bodyBytes <= 60000
+    }).then(function(response) {
+        if (!response.ok) cfg.lastSaved = previous;
+        return response.ok;
+    }).catch(function(error) {
+        cfg.lastSaved = previous;
+        console.log('Alias session: save failed', error);
+        return false;
+    });
+}
+
+function navigateWithAliasSessionSave(url, waitForSave) {
+    if (aliasSessionLogoutNavigation) return;
+    aliasSessionLogoutNavigation = true;
+    if (!getAliasSessionConfig()) {
+        window.location.href = url;
+        return;
+    }
+    if (!waitForSave) {
+        flushAliasSession(true, true);
+        window.location.href = url;
+        return;
+    }
+    let navigated = false;
+    const go = function() {
+        if (navigated) return;
+        navigated = true;
+        window.location.href = url;
+    };
+    flushAliasSession(false, true).then(go, go);
+    setTimeout(go, 1500);
+}
+
+function startAliasSessionPersistence() {
+    const cfg = getAliasSessionConfig();
+    if (!cfg || aliasSessionAutosaveStarted) return;
+    aliasSessionAutosaveStarted = true;
+    restoreAliasSession();
+    setInterval(function() {
+        if (!document.hidden) flushAliasSession(false, false);
+    }, 20000);
+    document.addEventListener('visibilitychange', function() {
+        if (document.hidden) flushAliasSession(true, false);
+    });
+    window.addEventListener('pagehide', function() {
+        flushAliasSession(true, false);
+    });
+    document.addEventListener('click', function(event) {
+        let link = event.target;
+        while (link && link !== document && !(link.tagName && link.tagName.toLowerCase() === 'a')) {
+            link = link.parentNode;
+        }
+        if (!link || link === document || !link.getAttribute) return;
+        const href = link.getAttribute('href');
+        if (href === '/logout' || href === '/logout/') {
+            event.preventDefault();
+            event.stopPropagation();
+            navigateWithAliasSessionSave('/logout', true);
+        }
+    }, true);
+    console.log('Alias session persistence active for', cfg.alias);
+}
+
+startAliasSessionPersistence();
+
 function openAboutModal() {
     if (document.getElementById('aboutDrawer')) {
         openAboutDrawer();
@@ -59,15 +247,26 @@ function closeSessionExpiryModal() {
 }
 
 function redirectToLogin() {
-    window.location.href = '/logout';
+    // /login și /logout sunt chiar destinația logout-ului, iar main.js rulează
+    // și pe ele: la încărcare pornesc initSessionMonitoring() → checkSessionStatus(),
+    // iar /check-session răspunde not_authenticated când nu există sesiune. Fără
+    // garda asta, redirectul reintra pe aceeași pagină la infinit (buclă de
+    // reîncărcare). pathname, nu href: prinde și variantele cu query string.
+    const path = window.location.pathname;
+    if (path === '/login' || path === '/login/' ||
+        path === '/logout' || path === '/logout/') {
+        return;
+    }
+    navigateWithAliasSessionSave('/logout', false);
 }
 
 function logoutNow() {
     // Close session expiry modal
     closeSessionExpiryModal();
     
-    // Logout directly
-    window.location.href = '/logout';
+    // Give the alias snapshot a short chance to save. The session is still
+    // valid here, so the save can succeed before /logout destroys it.
+    navigateWithAliasSessionSave('/logout', true);
 }
 
 function continueSession() {
@@ -97,16 +296,20 @@ function continueSession() {
     });
 }
 
-function closeSessionExpiryModal() {
-    const modal = document.getElementById('sessionExpiryModal');
+function openComfyDisconnectModal() {
+    const modal = document.getElementById('comfyDisconnectModal');
+    if (modal) {
+        modal.style.display = 'block';
+    }
+}
+
+function closeComfyDisconnectModal() {
+    const modal = document.getElementById('comfyDisconnectModal');
     if (modal) {
         modal.style.display = 'none';
     }
-    if (expiryCountdownInterval) {
-        clearInterval(expiryCountdownInterval);
-        expiryCountdownInterval = null;
-    }
 }
+
 function startExpiryCountdown() {
     let timeLeft = 60;
     const countdownElement = document.getElementById('expiryCountdown');
@@ -1019,7 +1222,17 @@ function checkSessionStatus() {
             updateSessionTimer(data.time_remaining);
         } else if (data.status === 'session_expired') {
             redirectToLogin();
+        } else if (data.status === 'not_authenticated') {
+            // sesiunea nu mai există server-side (expirată și deja deconectată,
+            // sau server restartat): nu lăsăm pagina moartă pe loc
+            redirectToLogin();
         } else if (data.status === 'authenticated') {
+            // Show/hide the disconnect modal based on ComfyUI instance readiness
+            if (data.ready === false) {
+                openComfyDisconnectModal();
+            } else {
+                closeComfyDisconnectModal();
+            }
             // Update timer display based on remaining time
             updateSessionTimer(data.time_remaining);
             // Ensure chat button is visible
