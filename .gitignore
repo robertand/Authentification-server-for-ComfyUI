@@ -10,11 +10,15 @@ venv/
 auth_server.log
 plugin_server.log
 
-# Configuration & Data
+# Configuration & Data (secrets + runtime user data)
+# comfyui_auth_config.default.json is the safe template - it stays tracked.
 comfyui_auth_config.json
 plugin_config.json
 comfyui_usage_stats.json
-chat_files/
+chat_files/*
+!chat_files/.gitkeep
+workflows/*
+!workflows/.gitkeep
 backup/
 
 # System

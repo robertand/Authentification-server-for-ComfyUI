@@ -1,0 +1,52 @@
+{
+  "auth_port": 7861,
+  "admin_port": 8199,
+  "users": {
+    "user1": {
+      "password": "comfy.123",
+      "comfy_url": "http://127.0.0.1:8188",
+      "instances": 0,
+      "max_instances": 2,
+      "session_timeout": 60,
+      "enabled": true,
+      "nginx_auth": {
+        "enabled": false,
+        "username": "",
+        "password": ""
+      }
+    },
+    "user2": {
+      "password": "comfy.123",
+      "comfy_url": "http://127.0.0.1:8188",
+      "instances": 0,
+      "max_instances": 2,
+      "session_timeout": 60,
+      "enabled": true,
+      "nginx_auth": {
+        "enabled": false,
+        "username": "",
+        "password": ""
+      }
+    }
+  },
+  "admin": {
+    "password": "admin123",
+    "enabled": true
+  },
+  "workflow_root": "workflows",
+  "global_nginx_auth": {
+    "enabled": false,
+    "username": "",
+    "password": ""
+  },
+  "auto_enroll": {
+    "enabled": false,
+    "dir": "comfy_instances",
+    "scan_interval": 10,
+    "ttl": 90
+  },
+  "llm_ui": {
+    "enabled": false,
+    "url": ""
+  }
+}
